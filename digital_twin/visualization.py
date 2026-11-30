@@ -1,4 +1,10 @@
-"""Построение карты местности, телеметрии и статистики миссии."""
+"""Формирование подробного PNG-отчёта по уже завершённому расчёту миссии.
+
+Файл не выполняет симуляцию и не изменяет маршрут. По сохранённому журналу он
+строит карту с идеальной, истинной и оценённой БИНС траекториями, профили высоты,
+скорости, ошибки навигации и курса, а также выводит числовые итоги и проверку
+удлинения каждого манёвра. Результат аналогичен ``res/simulation_result.png``.
+"""
 
 from pathlib import Path
 
@@ -13,12 +19,16 @@ from sensors import angle_error_deg
 
 
 def _route_error(mission, positions: np.ndarray) -> np.ndarray:
+    """Вычисляет 3D-отклонение каждой записанной позиции от ближайшего сегмента маршрута."""
     route = mission.route_array
     result = np.full(len(positions), np.inf)
     for start, end in zip(route[:-1], route[1:]):
         segment = end - start
+        denominator = float(segment @ segment)
+        if denominator < 1e-9:
+            continue
         fraction = np.clip(
-            ((positions - start) @ segment) / float(segment @ segment),
+            ((positions - start) @ segment) / denominator,
             0.0,
             1.0,
         )
@@ -28,6 +38,7 @@ def _route_error(mission, positions: np.ndarray) -> np.ndarray:
 
 
 def plot_results(mission, logs: list[dict], statistics: dict, output_path: Path) -> None:
+    """Строит и сохраняет многосекционный графический отчёт по готовому журналу полёта."""
     time_min = np.array([row["time_s"] for row in logs]) / 60.0
     true = np.array([[row["true_x_m"], row["true_y_m"], row["true_z_m"]] for row in logs])
     estimated = np.array([
@@ -58,23 +69,27 @@ def plot_results(mission, logs: list[dict], statistics: dict, output_path: Path)
     text_axis = figure.add_subplot(grid[3, :])
     text_axis.axis("off")
 
-    x_grid = np.linspace(-100.0, 5550.0, 320)
-    y_grid = np.linspace(-450.0, 450.0, 150)
+    bounds = mission.config["bounds"]
+    x_grid = np.linspace(bounds["x_min"], bounds["x_max"], 320)
+    y_grid = np.linspace(bounds["y_min"], bounds["y_max"], 150)
     xx, yy = np.meshgrid(x_grid, y_grid)
     terrain = mission.terrain.height(xx, yy)
     contour = map_axis.contourf(xx, yy, terrain, levels=28, cmap="terrain", alpha=0.9)
     colorbar = figure.colorbar(contour, ax=map_axis, pad=0.01, fraction=0.025)
     colorbar.set_label("Высота рельефа, м")
 
-    map_axis.add_patch(Circle((600.0, 0.0), 65.0, color="red", alpha=0.3, label="Запретная зона"))
-    map_axis.add_patch(Circle((600.0, 0.0), 65.0, fill=False, edgecolor="red", linewidth=2.0))
-    map_axis.add_patch(Rectangle(
-        (4765.0, -140.0), 70.0, 280.0,
-        facecolor="dimgray", edgecolor="white", alpha=0.75, label="Мост",
-    ))
-    for obstacle in mission.obstacles[1:7]:
-        marker = "^" if obstacle.kind == "vertical" else "s"
-        map_axis.scatter(obstacle.x, obstacle.y, marker=marker, s=70, c="black", zorder=6)
+    for obstacle in mission.obstacles:
+        if obstacle.kind == "no_fly":
+            map_axis.add_patch(Circle((obstacle.x, obstacle.y), obstacle.radius_m, color="red", alpha=0.3))
+            map_axis.add_patch(Circle((obstacle.x, obstacle.y), obstacle.radius_m, fill=False, edgecolor="red", linewidth=2.0))
+        elif obstacle.kind == "bridge":
+            map_axis.add_patch(Rectangle(
+                (obstacle.x - 35.0, obstacle.y - 140.0), 70.0, 280.0,
+                facecolor="dimgray", edgecolor="white", alpha=0.75,
+            ))
+        else:
+            marker = "^" if obstacle.kind == "vertical" else "s"
+            map_axis.scatter(obstacle.x, obstacle.y, marker=marker, s=70, c="black", zorder=6)
     for obstacle in mission.obstacles:
         map_axis.annotate(
             str(obstacle.number),
@@ -106,8 +121,8 @@ def plot_results(mission, logs: list[dict], statistics: dict, output_path: Path)
     map_axis.set_title("Цифровой двойник миссии: рельеф, идеальный и фактический маршруты")
     map_axis.set_xlabel("X, восток, м")
     map_axis.set_ylabel("Y, север, м")
-    map_axis.set_xlim(-100.0, 5550.0)
-    map_axis.set_ylim(-450.0, 450.0)
+    map_axis.set_xlim(bounds["x_min"], bounds["x_max"])
+    map_axis.set_ylim(bounds["y_min"], bounds["y_max"])
     map_axis.set_aspect("equal")
     map_axis.legend(loc="upper right", ncol=3, fontsize=9)
 
@@ -116,7 +131,8 @@ def plot_results(mission, logs: list[dict], statistics: dict, output_path: Path)
     altitude_axis.plot(mission.route_array[:, 0], mission.route_array[:, 2], "--", color="navy", label="Идеальная высота")
     altitude_axis.plot(true[:, 0], true[:, 2], color="red", linewidth=1.3, label="Фактическая высота")
     altitude_axis.plot(true[::5, 0], barometer[::5], color="purple", linewidth=0.6, alpha=0.55, label="BMP390")
-    altitude_axis.axhline(mission.bridge_deck_m, xmin=0.84, xmax=0.90, color="dimgray", linewidth=5.0, label="Пролёт моста")
+    if np.isfinite(mission.bridge_deck_m):
+        altitude_axis.axhline(mission.bridge_deck_m, color="dimgray", linewidth=2.0, alpha=0.5, label="Нижний пролёт моста")
     altitude_axis.set_title("Профиль высоты")
     altitude_axis.set_xlabel("X, м")
     altitude_axis.set_ylabel("Абсолютная высота, м")
@@ -174,8 +190,14 @@ def plot_results(mission, logs: list[dict], statistics: dict, output_path: Path)
         if features["radar_altimeter"]
         else "Радиовысотомер: отключён"
     )
+    bridge_text = (
+        f"Запас высоты под мостом: {statistics['bridge_deck_clearance_m']:.2f} м"
+        if statistics["bridge_deck_clearance_m"] is not None
+        else "Мост на маршруте отсутствует"
+    )
+    result_text = statistics["completion_reason"]
     left_text = "\n".join([
-        "ИТОГИ МИССИИ",
+        f"ИТОГИ МИССИИ: {result_text}",
         f"Время полёта: {statistics['flight_time_s'] / 60.0:.2f} мин",
         f"Длина идеального маршрута: {statistics['ideal_route_length_m'] / 1000.0:.3f} км",
         f"Фактически пройдено: {statistics['actual_route_length_m'] / 1000.0:.3f} км",
@@ -191,7 +213,8 @@ def plot_results(mission, logs: list[dict], statistics: dict, output_path: Path)
         f"Обновлений скорости в EKF: {statistics['velocity_updates']}",
         f"Отбраковано измерений IST8310: {statistics['magnetic_rejections']}",
         f"Входов в запретную зону: {statistics['no_fly_zone_violations']}",
-        f"Запас высоты под мостом: {statistics['bridge_deck_clearance_m']:.2f} м",
+        bridge_text,
+        f"Остаток АКБ: {statistics['battery']['soc_pct']:.1f} %; израсходовано: {statistics['battery']['energy_used_wh']:.1f} Вт·ч",
         "Ветер: постоянный (0,45; −0,30) м/с + случайные порывы",
         "ICM-42688-P + БИНС/EKF15 + IWR6843AOP; ГНСС отсутствует",
     ])
@@ -204,10 +227,14 @@ def plot_results(mission, logs: list[dict], statistics: dict, output_path: Path)
         )
     right_lines.extend([
         "",
-        "Вертикальные облёты: подъём с 60 до 90 м над исходной поверхностью.",
-        "Пролёт под мостом: снижение с 60 до 25 м; нижняя плоскость моста — 35 м.",
-        "Удлинение рассчитано отдельно для локального участка каждого препятствия.",
+        "Удлинение рассчитано для расчётных узлов каждого манёвра.",
+        "Траектория сглажена сплайнами; обходы зон построены касательными дугами.",
     ])
+    if mission.config.get("scenario") == "assignment":
+        right_lines.extend([
+            "Вертикальные облёты: подъём с 60 до 90 м над исходной поверхностью.",
+            "Пролёт под мостом: расчётные 25 м; сглаженный безопасный профиль.",
+        ])
     text_axis.text(0.01, 0.97, left_text, va="top", ha="left", fontsize=10.5, family="monospace")
     text_axis.text(0.52, 0.97, "\n".join(right_lines), va="top", ha="left", fontsize=10.5, family="monospace")
 

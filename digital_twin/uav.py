@@ -1,4 +1,11 @@
-"""Симуляция квадрокоптера с кватернионной БИНС и комплексированием без ГНСС."""
+"""Полный расчёт полёта квадрокоптера, БИНС/EKF15 и итоговых отчётов.
+
+Модуль связывает маршрут, датчики, навигационный фильтр, динамику управления и
+батарею. Он используется двумя способами: CLI выполняет расчёт и пишет CSV/JSON/PNG,
+а сервер станции заранее создаёт запись телеметрии для последующего воспроизведения.
+Во время 3D-просмотра методы физического шага не вызываются. Также реализованы
+аварийная посадка по критическому заряду и серия независимых прогонов Монте-Карло.
+"""
 
 import argparse
 import csv
@@ -9,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
+from battery import BatteryModel
 from configuration import SimulationFeatures
 from mission import Mission
 from navigation import (
@@ -34,10 +42,15 @@ from sensors import (
 
 
 class UAV:
+    """Динамика канала управления скоростью квадрокоптера с ограничениями ускорения и рывка."""
     def __init__(self):
+        """Задаёт инерцию регулятора и предельные ускорение, рывок и вертикальную скорость."""
         self.commanded_velocity = np.zeros(3)
-        self.inertia_s = 0.85
-        self.kp = 1.1
+        self.commanded_acceleration = np.zeros(3)
+        self.response_s = 0.55
+        self.max_horizontal_acceleration_m_s2 = 3.2
+        self.max_vertical_acceleration_m_s2 = 2.2
+        self.max_jerk_m_s3 = 5.0
 
     def compute_velocity(
         self,
@@ -46,32 +59,65 @@ class UAV:
         speed_limit: float,
         dt: float,
     ) -> np.ndarray:
-        desired = (target - estimated_position) * self.kp
-        speed = float(np.linalg.norm(desired))
-        if speed > speed_limit:
-            desired *= speed_limit / speed
-        alpha = 1.0 - math.exp(-dt / self.inertia_s)
-        self.commanded_velocity += alpha * (desired - self.commanded_velocity)
-        return self.commanded_velocity
+        """Вычисляет командную скорость к узлу с плавным торможением и ограничением динамики."""
+        error = target - estimated_position
+        distance = float(np.linalg.norm(error))
+        desired = error * 1.15
+        desired_speed = float(np.linalg.norm(desired))
+        arrival_speed = math.sqrt(2.0 * self.max_horizontal_acceleration_m_s2 * distance)
+        speed_limit = max(0.4, min(speed_limit, arrival_speed))
+        if desired_speed > speed_limit:
+            desired *= speed_limit / desired_speed
+        desired[2] = float(np.clip(desired[2], -3.0, 4.0))
+        acceleration = (desired - self.commanded_velocity) / self.response_s
+        horizontal_acceleration = float(np.linalg.norm(acceleration[:2]))
+        if horizontal_acceleration > self.max_horizontal_acceleration_m_s2:
+            acceleration[:2] *= self.max_horizontal_acceleration_m_s2 / horizontal_acceleration
+        acceleration[2] = float(np.clip(
+            acceleration[2],
+            -self.max_vertical_acceleration_m_s2,
+            self.max_vertical_acceleration_m_s2,
+        ))
+        jerk = (acceleration - self.commanded_acceleration) / dt
+        jerk_norm = float(np.linalg.norm(jerk))
+        if jerk_norm > self.max_jerk_m_s3:
+            acceleration = self.commanded_acceleration + jerk * (self.max_jerk_m_s3 / jerk_norm) * dt
+        self.commanded_acceleration = acceleration
+        self.commanded_velocity += acceleration * dt
+        horizontal_speed = float(np.linalg.norm(self.commanded_velocity[:2]))
+        if horizontal_speed > 18.0:
+            self.commanded_velocity[:2] *= 18.0 / horizontal_speed
+        self.commanded_velocity[2] = float(np.clip(self.commanded_velocity[2], -4.0, 5.0))
+        return self.commanded_velocity.copy()
 
 
 class FlightSimulation:
+    """Полная физическая, навигационная и энергетическая симуляция одной миссии без ГНСС."""
     def __init__(
         self,
         seed: int = 42,
         dt: float = 0.005,
         features: SimulationFeatures | None = None,
+        mission: Mission | None = None,
     ):
-        self.mission = Mission()
+        """Создаёт истинное состояние, ошибки выставки, датчики, EKF15, батарею и журнал."""
+        self.mission = mission or Mission()
         self.features = features or SimulationFeatures()
+        settings = self.mission.settings
+        self.battery = BatteryModel(
+            settings["initial_soc_pct"],
+            settings["reserve_pct"],
+            settings["critical_soc_pct"],
+        )
         self.dt = dt
         self.rng = np.random.default_rng(seed)
         self.drone = UAV()
         self.true_position = self.mission.route_array[0].copy()
-        self.true_heading_deg = 90.0
+        first_leg = self.mission.route_array[1] - self.mission.route_array[0]
+        self.true_heading_deg = math.degrees(math.atan2(first_leg[0], first_leg[1])) % 360.0
         self.true_ground_velocity = np.zeros(3)
         initial_specific_force = -GRAVITY_ENU
-        initial_rotation = rotation_from_specific_force(initial_specific_force, 90.0)
+        initial_rotation = rotation_from_specific_force(initial_specific_force, self.true_heading_deg)
         self.true_attitude = quaternion_from_rotation_matrix(initial_rotation)
         self.true_omega_rad_s = np.zeros(3)
         self.true_specific_force_body = initial_rotation.T @ initial_specific_force
@@ -102,7 +148,7 @@ class FlightSimulation:
         self.next_log_s = 0.0
         self.pending_velocity_updates: list[tuple[float, object]] = []
         self.last_barometer = self.barometer.read(self.true_position[2], 15.0, 0.0)
-        self.last_magnetometer = self.magnetometer.read(90.0, np.zeros(3), 15.0)
+        self.last_magnetometer = self.magnetometer.read(self.true_heading_deg, np.zeros(3), 15.0)
         self.magnetic_accepted = False
         self.last_radar_agl_m = 2.0 if self.features.radar_altimeter else float("nan")
         self.last_doppler_reading = None
@@ -116,13 +162,20 @@ class FlightSimulation:
         self.vio_outage_s = 0.0
         self.logs: list[dict] = []
         self.completed = False
+        self.failed = False
+        self.completion_reason = ""
+        self.failsafe_active = False
+        self.emergency_landing_xy: np.ndarray | None = None
+        self.flight_events: list[dict] = []
         self._record_log()
 
     @property
     def estimated_heading_deg(self) -> float:
+        """Возвращает курс, оценённый БИНС, а не истинный курс модели."""
         return self.ins.solution.heading_deg
 
     def _update_disturbance(self) -> None:
+        """Обновляет случайные порывы ветра через коррелированный процесс Орнштейна—Уленбека."""
         tau_s = 2.5
         diffusion = 0.25 * math.sqrt(2.0 * self.dt / tau_s)
         self.gust_enu_m_s += (
@@ -132,18 +185,25 @@ class FlightSimulation:
         self.gust_enu_m_s[2] *= 0.2
 
     def _update_navigation(self, temperature_c: float) -> None:
+        """Получает измерения разрешённых датчиков и выполняет прогноз и коррекции EKF15."""
         imu_reading = self.imu.read(
             self.true_omega_rad_s,
             self.true_specific_force_body,
             temperature_c,
         )
+        self.last_imu_reading = imu_reading
         self.ins.predict(
             imu_reading.gyro_rad_s,
             imu_reading.specific_force_m_s2,
             self.dt,
         )
 
-        over_water = abs(self.true_position[0] - 4800.0) < 140.0
+        over_water = any(
+            o.kind == "bridge"
+            and abs(self.true_position[0] - o.x) < 140.0
+            and abs(self.true_position[1] - o.y) < 180.0
+            for o in self.mission.obstacles
+        )
         if self.features.vio:
             self.vio_available = self.mission.terrain.vio_available(
                 self.true_position[0], self.true_position[1]
@@ -157,7 +217,7 @@ class FlightSimulation:
                 if reading is not None:
                     self.pending_velocity_updates.append((self.time_s + 0.12, reading))
 
-        if self.time_s + 1e-9 >= self.next_doppler_s:
+        if self.features.doppler_radar and self.time_s + 1e-9 >= self.next_doppler_s:
             reading = self.doppler_radar.read(
                 self.true_ground_velocity,
                 rotation_matrix_from_quaternion(self.true_attitude),
@@ -178,7 +238,7 @@ class FlightSimulation:
             if self.ins.update_velocity(reading.velocity_enu_m_s, effective_sigma):
                 self.velocity_updates += 1
 
-        if self.time_s + 1e-9 >= self.next_barometer_s:
+        if self.features.barometer and self.time_s + 1e-9 >= self.next_barometer_s:
             self.last_barometer = self.barometer.read(
                 self.true_position[2], temperature_c, self.time_s
             )
@@ -199,7 +259,7 @@ class FlightSimulation:
             ) + self.last_radar_agl_m
             self.ins.update_altitude(radar_absolute_z, 1.8)
 
-        if self.time_s + 1e-9 >= self.next_magnetometer_s:
+        if self.features.magnetometer and self.time_s + 1e-9 >= self.next_magnetometer_s:
             disturbance = self.mission.terrain.magnetic_disturbance_enu_ut(
                 self.true_position[0], self.true_position[1]
             )
@@ -238,6 +298,7 @@ class FlightSimulation:
                         self.failed_fixes += 1
 
     def _update_true_attitude(self, commanded_acceleration: np.ndarray) -> None:
+        """Переводит командное ускорение в истинные ориентацию, угловую скорость и удельную силу."""
         specific_force_enu = commanded_acceleration - GRAVITY_ENU
         rotation = rotation_from_specific_force(specific_force_enu, self.true_heading_deg)
         new_attitude = quaternion_from_rotation_matrix(rotation)
@@ -249,6 +310,7 @@ class FlightSimulation:
         self.true_specific_force_body = rotation.T @ specific_force_enu
 
     def _record_log(self) -> None:
+        """Добавляет в CSV-журнал полный снимок истины, оценки, датчиков, АКБ и цели."""
         target = self.mission.route_array[min(self.target_index, len(self.mission.waypoints) - 1)]
         true_agl = self.true_position[2] - self.mission.terrain.height(
             self.true_position[0], self.true_position[1]
@@ -298,29 +360,67 @@ class FlightSimulation:
             "position_fix_accepted": int(self.last_fix_accepted),
             "gyro_bias_estimate_deg_s": float(np.linalg.norm(np.rad2deg(state.gyro_bias))),
             "accel_bias_estimate_m_s2": float(np.linalg.norm(state.accelerometer_bias)),
+            "battery_soc_pct": self.battery.soc_pct,
+            "battery_voltage_v": self.battery.voltage_v,
+            "battery_power_w": self.battery.power_w,
+            "battery_status": self.battery.status,
+            "commanded_acceleration_m_s2": float(np.linalg.norm(self.drone.commanded_acceleration)),
+            "failsafe_active": int(self.failsafe_active),
             "target_label": self.mission.waypoints[min(
                 self.target_index, len(self.mission.waypoints) - 1
             )].label,
         })
 
+    def _emit_flight_event(self, level: str, text: str) -> None:
+        """Сохраняет текстовое событие с меткой времени для бортового журнала."""
+        self.flight_events.append({"t": round(self.time_s, 1), "level": level, "text": text})
+
+    def _begin_emergency_landing(self) -> None:
+        """Фиксирует текущие X/Y и переводит аппарат в режим вертикальной аварийной посадки."""
+        if self.failsafe_active or self.completed:
+            return
+        self.failsafe_active = True
+        self.emergency_landing_xy = self.true_position[:2].copy()
+        self.emergency_started_s = self.time_s
+        self._emit_flight_event(
+            "err",
+            f"Критический заряд {self.battery.soc_pct:.1f}%: маршрут прекращён, автоматическая посадка",
+        )
+
+    def _finish_mission(self, failed: bool, reason: str) -> None:
+        """Фиксирует признак завершения, успех или отказ и человекочитаемую причину."""
+        self.completed = True
+        self.failed = failed
+        self.completion_reason = reason
+
     def step(self) -> bool:
+        """Выполняет один шаг 0,005 с: ветер, БИНС, управление, динамика, АКБ и проверки безопасности."""
         if self.completed:
             return False
-        target_waypoint = self.mission.waypoints[self.target_index]
-        target = self.mission.route_array[self.target_index]
+        if self.battery.status in {"critical", "depleted"}:
+            self._begin_emergency_landing()
+        if self.failsafe_active:
+            landing_z = self.mission.terrain.height(*self.emergency_landing_xy) + 0.15
+            target = np.array([*self.emergency_landing_xy, landing_z])
+            target_speed = 2.0
+        else:
+            target_waypoint = self.mission.waypoints[self.target_index]
+            target = self.mission.route_array[self.target_index]
+            target_speed = target_waypoint.speed_m_s
         self._update_disturbance()
         temperature_c = 15.0 + 4.0 * (1.0 - math.exp(-self.time_s / 300.0))
         self._update_navigation(temperature_c)
 
-        previous_command = self.drone.commanded_velocity.copy()
-        self.drone.compute_velocity(
-            self.ins.solution.position, target, target_waypoint.speed_m_s, self.dt
-        )
-        commanded_acceleration = (self.drone.commanded_velocity - previous_command) / self.dt
-        self.true_ground_velocity = (
-            self.drone.commanded_velocity + self.wind_enu_m_s + self.gust_enu_m_s
-        )
+        self.drone.compute_velocity(self.ins.solution.position, target, target_speed, self.dt)
+        commanded_acceleration = self.drone.commanded_acceleration.copy()
+        self.true_ground_velocity = self.drone.commanded_velocity + self.wind_enu_m_s + self.gust_enu_m_s
         self.true_position += self.true_ground_velocity * self.dt
+        ground_z = self.mission.terrain.height(self.true_position[0], self.true_position[1])
+        if self.true_position[2] < ground_z + 0.15:
+            self.true_position[2] = ground_z + 0.15
+            if self.true_ground_velocity[2] < 0.0:
+                self.true_ground_velocity[2] = 0.0
+                self.drone.commanded_velocity[2] = 0.0
 
         horizontal_speed = float(np.linalg.norm(self.true_ground_velocity[:2]))
         if horizontal_speed > 0.7:
@@ -328,18 +428,44 @@ class FlightSimulation:
                 self.true_ground_velocity[0], self.true_ground_velocity[1]
             )) % 360.0
             heading_change = angle_error_deg(desired_heading, self.true_heading_deg)
-            maximum_change = 120.0 * self.dt
+            maximum_change = 95.0 * self.dt
             heading_change = float(np.clip(heading_change, -maximum_change, maximum_change))
             self.true_heading_deg = (self.true_heading_deg + heading_change) % 360.0
         self._update_true_attitude(commanded_acceleration)
 
+        previous_battery_status = self.battery.status
+        total_wind = self.wind_enu_m_s + self.gust_enu_m_s
+        self.battery.update(self.true_ground_velocity, total_wind, self.dt, temperature_c)
         self.time_s += self.dt
-        distance_to_target = float(np.linalg.norm(target - self.ins.solution.position))
-        reach_radius = 1.5 if self.target_index == len(self.mission.waypoints) - 1 else 4.0
-        if distance_to_target < reach_radius:
-            self.target_index += 1
-            if self.target_index >= len(self.mission.waypoints):
-                self.completed = True
+        if self.battery.status != previous_battery_status:
+            if self.battery.status == "warning":
+                self._emit_flight_event("warn", f"Заряд {self.battery.soc_pct:.1f}%: приближение к резерву")
+            elif self.battery.status == "reserve":
+                self._emit_flight_event("warn", f"Резерв АКБ {self.battery.reserve_pct:.0f}% достигнут; продолжение небезопасно")
+            elif self.battery.status in {"critical", "depleted"}:
+                self._begin_emergency_landing()
+
+        true_agl = self.true_position[2] - ground_z
+        if self.failsafe_active and true_agl <= 0.35 and self.time_s - self.emergency_started_s > 2.0:
+            self._finish_mission(True, "Аварийная посадка из-за критического заряда")
+        elif not self.failsafe_active:
+            collision = self.mission.obstacle_collision(self.true_position)
+            if collision is not None:
+                self._finish_mission(True, f"Столкновение: {collision}")
+            else:
+                estimated_position = self.ins.solution.position
+                distance_to_target = float(np.linalg.norm(target - estimated_position))
+                final_point = self.target_index == len(self.mission.waypoints) - 1
+                reach_radius = 2.5 if final_point else max(3.5, min(9.0, target_speed * 0.75))
+                passed_target = False
+                if not final_point and distance_to_target < 18.0:
+                    next_target = self.mission.route_array[self.target_index + 1]
+                    tangent = next_target - target
+                    passed_target = float((estimated_position - target) @ tangent) > 0.0
+                if distance_to_target < reach_radius or passed_target:
+                    self.target_index += 1
+                    if self.target_index >= len(self.mission.waypoints):
+                        self._finish_mission(False, "Маршрут завершён")
 
         if self.time_s + 1e-9 >= self.next_log_s or self.completed:
             self._record_log()
@@ -347,6 +473,7 @@ class FlightSimulation:
         return not self.completed
 
     def run(self, maximum_time_s: float = 1800.0) -> None:
+        """Рассчитывает миссию целиком до завершения или заданного ограничения времени."""
         while not self.completed and self.time_s < maximum_time_s:
             self.step()
         if not self.completed:
@@ -354,6 +481,7 @@ class FlightSimulation:
         self._record_log()
 
     def _distance_to_ideal_route(self, positions: np.ndarray, dimensions: int) -> np.ndarray:
+        """Вычисляет минимальное расстояние от каждой позиции до сегментов маршрута в 2D или 3D."""
         route = self.mission.route_array[:, :dimensions]
         points = positions[:, :dimensions]
         minimum = np.full(len(points), np.inf)
@@ -368,6 +496,7 @@ class FlightSimulation:
         return minimum
 
     def statistics(self) -> dict:
+        """Сводит весь журнал в подробные итоговые метрики маршрута, БИНС, датчиков и батареи."""
         true_positions = np.array([[row["true_x_m"], row["true_y_m"], row["true_z_m"]] for row in self.logs])
         estimated_positions = np.array([
             [row["estimated_x_m"], row["estimated_y_m"], row["estimated_z_m"]]
@@ -387,17 +516,25 @@ class FlightSimulation:
         agl = np.array([row["true_agl_m"] for row in self.logs])
         cruise_agl = np.array([
             row["true_agl_m"] for row in self.logs
-            if 100.0 <= row["true_x_m"] <= 5350.0
+            if row["true_agl_m"] > 5.0
         ])
+        if cruise_agl.size == 0:
+            cruise_agl = agl
         no_fly_violations = sum(
             self.mission.is_in_no_fly_zone(row["true_x_m"], row["true_y_m"])
             for row in self.logs
         )
-        bridge_index = min(
-            range(len(self.logs)),
-            key=lambda i: abs(self.logs[i]["true_x_m"] - 4800.0),
-        )
-        bridge_clearance = self.mission.bridge_deck_m - self.logs[bridge_index]["true_z_m"]
+        bridge = next((o for o in self.mission.obstacles if o.kind == "bridge"), None)
+        bridge_clearance = None
+        if bridge is not None:
+            bridge_index = min(
+                range(len(self.logs)),
+                key=lambda i: np.hypot(
+                    self.logs[i]["true_x_m"] - bridge.x,
+                    self.logs[i]["true_y_m"] - bridge.y,
+                ),
+            )
+            bridge_clearance = self.mission.bridge_deck_m - self.logs[bridge_index]["true_z_m"]
         event_statistics = [
             {
                 "number": event.obstacle.number,
@@ -411,6 +548,9 @@ class FlightSimulation:
         ]
         return {
             "completed": self.completed,
+            "failed": self.failed,
+            "completion_reason": self.completion_reason,
+            "failsafe_active": self.failsafe_active,
             "enabled_features": self.features.as_dict(),
             "flight_time_s": self.time_s,
             "ideal_route_length_m": self.mission.ideal_length_m,
@@ -438,11 +578,16 @@ class FlightSimulation:
             "final_accel_bias_estimate_m_s2": float(np.linalg.norm(self.ins.solution.accelerometer_bias)),
             "no_fly_zone_violations": no_fly_violations,
             "bridge_deck_clearance_m": bridge_clearance,
-            "bridge_passed_under_deck": bool(bridge_clearance > 0.0),
+            "bridge_passed_under_deck": bool(bridge_clearance is not None and bridge_clearance > 0.0),
+            "battery": self.battery.as_dict(),
+            "max_commanded_acceleration_m_s2": float(max(
+                row["commanded_acceleration_m_s2"] for row in self.logs
+            )),
             "events": event_statistics,
         }
 
     def write_outputs(self, output_dir: Path, with_figure: bool = True) -> dict:
+        """Сохраняет route.csv, flight_log.csv, summary.json и при необходимости графический отчёт."""
         output_dir.mkdir(parents=True, exist_ok=True)
         with (output_dir / "route.csv").open("w", newline="", encoding="utf-8-sig") as file:
             writer = csv.writer(file)
@@ -470,11 +615,12 @@ class FlightSimulation:
 
 
 def _print_summary(statistics: dict) -> None:
+    """Печатает основные итоги одиночного расчёта и состояние дополнительных каналов."""
     features = statistics["enabled_features"]
     print("Дополнительные модули: VIO={0}, радиовысотомер={1}, ориентиры={2}".format(
         features["vio"], features["radar_altimeter"], features["landmark_correction"]
     ))
-    print(f"Полёт завершён за {statistics['flight_time_s'] / 60.0:.2f} мин")
+    print(f"Время полёта: {statistics['flight_time_s'] / 60.0:.2f} мин")
     print(f"Идеальный / фактический путь: {statistics['ideal_route_length_m']:.1f} / "
           f"{statistics['actual_route_length_m']:.1f} м")
     print(f"СКО / максимум ошибки навигации: {statistics['navigation_error_rms_m']:.2f} / "
@@ -491,16 +637,24 @@ def _print_summary(statistics: dict) -> None:
         print("VIO отключена")
     print(f"Минимальная высота на маршруте: {statistics['minimum_en_route_agl_m']:.2f} м")
     print(f"Нарушений запретной зоны: {statistics['no_fly_zone_violations']}")
-    print(f"Запас под мостом: {statistics['bridge_deck_clearance_m']:.2f} м")
+    if statistics["bridge_deck_clearance_m"] is not None:
+        print(f"Запас под мостом: {statistics['bridge_deck_clearance_m']:.2f} м")
+    print(f"Остаток батареи: {statistics['battery']['soc_pct']:.1f}%")
+    print(f"Итог: {statistics['completion_reason']}")
 
 
 def main() -> None:
+    """Разбирает аргументы CLI, выполняет одиночный прогон или серию Монте-Карло и сохраняет результаты."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--monte-carlo", type=int, default=1, metavar="N")
     parser.add_argument("--enable-vio", action="store_true")
     parser.add_argument("--enable-radar-altimeter", action="store_true")
     parser.add_argument("--enable-landmarks", action="store_true")
+    parser.add_argument("--disable-barometer", action="store_true")
+    parser.add_argument("--disable-magnetometer", action="store_true")
+    parser.add_argument("--disable-doppler", action="store_true")
+    parser.add_argument("--mission", type=Path, help="JSON-файл карты и миссии из редактора")
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -512,14 +666,21 @@ def main() -> None:
     if args.monte_carlo < 1:
         parser.error("--monte-carlo должен быть не меньше 1")
     features = SimulationFeatures(
+        barometer=not args.disable_barometer,
+        magnetometer=not args.disable_magnetometer,
+        doppler_radar=not args.disable_doppler,
         vio=args.enable_vio,
         radar_altimeter=args.enable_radar_altimeter,
         landmark_correction=args.enable_landmarks,
     )
+    mission = None
+    if args.mission:
+        with args.mission.open(encoding="utf-8") as file:
+            mission = Mission(json.load(file))
 
     all_statistics = []
     for run_index in range(args.monte_carlo):
-        simulation = FlightSimulation(seed=args.seed + run_index, features=features)
+        simulation = FlightSimulation(seed=args.seed + run_index, features=features, mission=mission)
         simulation.run()
         run_directory = args.output_dir if run_index == 0 else args.output_dir / f"run_{run_index + 1:03d}"
         statistics = simulation.write_outputs(run_directory, with_figure=run_index == 0)

@@ -1,4 +1,10 @@
-"""Кватернионная механизация БИНС и 15-компонентный фильтр ошибок."""
+"""Кватернионная механизация БИНС и 15-компонентный error-state EKF.
+
+Модуль не знает о маршруте и графическом интерфейсе. Он содержит операции с
+ориентацией, текущее навигационное решение и фильтр ошибок. Состояние EKF включает
+ошибки позиции, скорости, ориентации, смещения гироскопов и акселерометров. ГНСС
+здесь отсутствует: коррекции поступают только от моделей разрешённых датчиков.
+"""
 
 from dataclasses import dataclass
 from math import atan2, cos, sin
@@ -9,10 +15,12 @@ GRAVITY_ENU = np.array([0.0, 0.0, -9.80665])
 
 
 def normalize_quaternion(q: np.ndarray) -> np.ndarray:
+    """Возвращает единичный кватернион, устраняя накопленную ошибку нормы."""
     return q / np.linalg.norm(q)
 
 
 def quaternion_multiply(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+    """Перемножает кватернионы ``[w, x, y, z]`` без изменения их порядка."""
     w1, x1, y1, z1 = left
     w2, x2, y2, z2 = right
     return np.array([
@@ -24,10 +32,16 @@ def quaternion_multiply(left: np.ndarray, right: np.ndarray) -> np.ndarray:
 
 
 def quaternion_conjugate(q: np.ndarray) -> np.ndarray:
+    """Возвращает сопряжение, то есть обратный поворот для единичного кватерниона."""
     return np.array([q[0], -q[1], -q[2], -q[3]])
 
 
 def rotation_vector_from_quaternion(q: np.ndarray) -> np.ndarray:
+    """Переводит кватернион в вектор малого поворота «ось × угол».
+
+    Знак скалярной части нормализуется для выбора короткого поворота, а предельный
+    случай нулевого угла обрабатывается без деления на нулевую норму.
+    """
     q = normalize_quaternion(q)
     if q[0] < 0.0:
         q = -q
@@ -39,6 +53,7 @@ def rotation_vector_from_quaternion(q: np.ndarray) -> np.ndarray:
 
 
 def quaternion_from_rotation_vector(vector: np.ndarray) -> np.ndarray:
+    """Создаёт единичный кватернион из вектора «ось × угол» в радианах."""
     angle = float(np.linalg.norm(vector))
     if angle < 1e-12:
         return normalize_quaternion(np.concatenate(([1.0], vector * 0.5)))
@@ -46,6 +61,7 @@ def quaternion_from_rotation_vector(vector: np.ndarray) -> np.ndarray:
 
 
 def rotation_matrix_from_quaternion(q: np.ndarray) -> np.ndarray:
+    """Строит матрицу поворота 3×3 из связанных осей в навигационные ENU."""
     w, x, y, z = normalize_quaternion(q)
     return np.array([
         [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
@@ -55,6 +71,11 @@ def rotation_matrix_from_quaternion(q: np.ndarray) -> np.ndarray:
 
 
 def quaternion_from_rotation_matrix(matrix: np.ndarray) -> np.ndarray:
+    """Преобразует матрицу поворота в кватернион численно устойчивым способом.
+
+    Выбирается одна из четырёх формул по наибольшему знаменателю, что предотвращает
+    потерю точности при поворотах, близких к 180 градусам.
+    """
     trace = float(np.trace(matrix))
     if trace > 0.0:
         scale = np.sqrt(trace + 1.0) * 2.0
@@ -73,7 +94,7 @@ def quaternion_from_rotation_matrix(matrix: np.ndarray) -> np.ndarray:
             (matrix[0, 2] + matrix[2, 0]) / scale,
         ])
     elif matrix[1, 1] > matrix[2, 2]:
-        scale = np.sqrt(1.0 + matrix[1, 1] - matrix[0, 0] - matrix[2, 2]) * 2.0
+        scale = np.sqrt(1.0 + matrix[1, 1] - matrix[2, 2]) * 2.0
         q = np.array([
             (matrix[0, 2] - matrix[2, 0]) / scale,
             (matrix[0, 1] + matrix[1, 0]) / scale,
@@ -92,6 +113,11 @@ def quaternion_from_rotation_matrix(matrix: np.ndarray) -> np.ndarray:
 
 
 def rotation_from_specific_force(specific_force_enu: np.ndarray, heading_deg: float) -> np.ndarray:
+    """Восстанавливает ориентацию корпуса FRD по ускорению и курсу.
+
+    Вектор удельной силы задаёт вертикальную ось корпуса, а курс выбирает продольную
+    ось в горизонтальной плоскости. Возвращается ортонормированный базис Body→ENU.
+    """
     heading = np.deg2rad(heading_deg)
     forward = np.array([sin(heading), cos(heading), 0.0])
     body_z = -specific_force_enu / np.linalg.norm(specific_force_enu)
@@ -102,17 +128,21 @@ def rotation_from_specific_force(specific_force_enu: np.ndarray, heading_deg: fl
 
 
 def heading_from_quaternion(q: np.ndarray) -> float:
+    """Извлекает курс в диапазоне 0…360° из текущей ориентации."""
     matrix = rotation_matrix_from_quaternion(q)
     return np.rad2deg(atan2(matrix[0, 0], matrix[1, 0])) % 360.0
 
 
 def skew(vector: np.ndarray) -> np.ndarray:
+    """Возвращает кососимметричную матрицу, эквивалентную векторному произведению."""
     x, y, z = vector
     return np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
 
 
 @dataclass
 class NavigationSolution:
+    """Полное решение БИНС и ковариация его пятнадцати компонентов ошибки."""
+
     position: np.ndarray
     velocity: np.ndarray
     attitude: np.ndarray
@@ -122,13 +152,20 @@ class NavigationSolution:
 
     @property
     def heading_deg(self) -> float:
+        """Предоставляет текущий курс в градусах без повторного хранения состояния."""
         return heading_from_quaternion(self.attitude)
 
 
 class ErrorStateINS:
-    """Ошибки: позиция, скорость, ориентация, смещения гироскопа и акселерометра."""
+    """Интегрирует IMU и корректирует ошибки измерениями остальных датчиков.
+
+    Номинальное решение хранится напрямую, а фильтр оценивает малые отклонения от
+    него. Такой подход сохраняет линейную модель EKF и естественно работает с
+    кватернионной ориентацией без углов Эйлера в векторе состояния.
+    """
 
     def __init__(self, position: np.ndarray, attitude: np.ndarray):
+        """Задаёт начальные позицию, ориентацию и ковариации выставки БИНС."""
         self.solution = NavigationSolution(
             position.copy(),
             np.zeros(3),
@@ -145,6 +182,11 @@ class ErrorStateINS:
         covariance[12:15, 12:15] = np.eye(3) * 0.15**2
 
     def predict(self, gyro_measurement: np.ndarray, accel_measurement: np.ndarray, dt: float) -> None:
+        """Интегрирует измерения IMU и распространяет ковариацию на шаг ``dt``.
+
+        Из измерений вычитаются текущие оценки смещений. Одновременно с позицией,
+        скоростью и кватернионом строятся матрица перехода и модель процессного шума.
+        """
         state = self.solution
         matrix = rotation_matrix_from_quaternion(state.attitude)
         omega = gyro_measurement - state.gyro_bias
@@ -179,6 +221,12 @@ class ErrorStateINS:
         noise: np.ndarray,
         apply_gate: bool = True,
     ) -> bool:
+        """Выполняет общий шаг коррекции EKF и возвращает, было ли оно принято.
+
+        Нормированная квадратичная невязка отбраковывает неправдоподобные измерения.
+        Ковариация обновляется по форме Джозефа, которая лучше сохраняет симметрию и
+        положительную определённость при последовательных коррекциях.
+        """
         state = self.solution
         covariance = state.covariance
         innovation_covariance = measurement_matrix @ covariance @ measurement_matrix.T + noise
@@ -207,6 +255,7 @@ class ErrorStateINS:
         return True
 
     def update_position(self, measured_position: np.ndarray, sigma_m: np.ndarray) -> bool:
+        """Корректирует три координаты с индивидуальными СКО в метрах."""
         matrix = np.zeros((3, 15))
         matrix[0:3, 0:3] = np.eye(3)
         return self._update(
@@ -216,6 +265,7 @@ class ErrorStateINS:
         )
 
     def update_horizontal_position(self, measured_position: np.ndarray, sigma_m: float) -> bool:
+        """Корректирует только X/Y по ориентиру, оставляя высоту независимой."""
         matrix = np.zeros((2, 15))
         matrix[0:2, 0:2] = np.eye(2)
         return self._update(
@@ -225,6 +275,7 @@ class ErrorStateINS:
         )
 
     def update_velocity(self, measured_velocity: np.ndarray, sigma_m_s: np.ndarray) -> bool:
+        """Принимает трёхкомпонентную скорость радара или VIO без жёсткой отбраковки."""
         matrix = np.zeros((3, 15))
         matrix[0:3, 3:6] = np.eye(3)
         return self._update(
@@ -235,6 +286,7 @@ class ErrorStateINS:
         )
 
     def update_altitude(self, measured_altitude: float, sigma_m: float) -> bool:
+        """Корректирует абсолютную высоту Z скалярным барометрическим измерением."""
         matrix = np.zeros((1, 15))
         matrix[0, 2] = 1.0
         return self._update(
@@ -249,6 +301,7 @@ class ErrorStateINS:
         sigma_deg: float,
         apply_gate: bool = True,
     ) -> bool:
+        """Корректирует курс с учётом кратчайшей угловой невязки через ±180°."""
         matrix = np.zeros((1, 15))
         matrix[0, 8] = 1.0
         residual_deg = (measured_heading_deg - self.solution.heading_deg + 180.0) % 360.0 - 180.0

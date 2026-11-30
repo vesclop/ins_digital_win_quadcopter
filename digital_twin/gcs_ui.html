@@ -1,4 +1,12 @@
 <!DOCTYPE html>
+<!--
+  Единый интерфейс наземной станции цифрового двойника БПЛА.
+  Сначала страница ждёт полный серверный расчёт и показывает подробный итоговый
+  отчёт. Затем Three.js воспроизводит готовые кадры: позиция, ориентация, датчики,
+  батарея, ошибки и события берутся из записи. Таймлайн не вызывает физику.
+  Дополнительно страница содержит HUD, авиагоризонт, осциллографы и управление
+  камерами; редактор карты вынесен в отдельный mission_editor.js.
+-->
 <html lang="ru">
 <head>
 <meta charset="UTF-8" />
@@ -105,12 +113,29 @@
     border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px;
   }
   .prog-header { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 11px; margin-bottom: 6px; color: var(--muted); }
-  .prog-track { position: relative; height: 10px; background: #162238; border-radius: 99px; overflow: visible; }
-  .prog-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #0284c7, #38bdf8, #34d399); border-radius: 99px; transition: width 0.12s; }
+  .prog-track { position: relative; height: 10px; margin: 5px 1px; background: #162238; border-radius: 99px; overflow: visible; }
+  .prog-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #0284c7, #38bdf8, #34d399); border-radius: 99px; transition: width 0.12s; pointer-events: none; }
+  .timeline-input {
+    position: absolute; left: 0; top: -7px; width: 100%; height: 24px; margin: 0;
+    appearance: none; -webkit-appearance: none; background: transparent; cursor: ew-resize; z-index: 3;
+  }
+  .timeline-input::-webkit-slider-runnable-track { height: 10px; background: transparent; }
+  .timeline-input::-webkit-slider-thumb {
+    appearance: none; -webkit-appearance: none; width: 12px; height: 22px; margin-top: -6px;
+    border: 2px solid #e0f2fe; border-radius: 4px; background: #0284c7;
+    box-shadow: 0 0 8px rgba(56,189,248,.7);
+  }
+  .timeline-input::-moz-range-track { height: 10px; background: transparent; }
+  .timeline-input::-moz-range-thumb {
+    width: 9px; height: 19px; border: 2px solid #e0f2fe; border-radius: 4px; background: #0284c7;
+  }
+  .timeline-input:focus-visible { outline: 1px solid var(--accent); outline-offset: 5px; border-radius: 5px; }
+  .timeline-input.seeking::-webkit-slider-thumb { background: var(--warn); }
+  button:disabled { opacity: .5; cursor: wait; }
   .obs-dot {
     position: absolute; top: -3px; width: 6px; height: 16px; border-radius: 3px;
     background: #f59e0b; transform: translateX(-50%); cursor: pointer;
-    border: 1px solid #080d17;
+    border: 1px solid #080d17; z-index: 4;
   }
   .obs-dot.bridge { background: #a855f7; width: 8px; }
   .obs-dot.nofly { background: #ef4444; }
@@ -197,6 +222,42 @@
     background: rgba(8,13,24,.92); align-items: center; justify-content: center;
     padding: 24px; text-align: center;
   }
+  .modal-screen {
+    position: fixed; inset: 0; z-index: 200; display: flex; align-items: center; justify-content: center;
+    padding: 24px; background: rgba(3,8,18,.96); backdrop-filter: blur(12px);
+  }
+  .calculation-box { max-width: 580px; text-align: center; line-height: 1.65; color: var(--muted); }
+  .calculation-box h1 { color: var(--text); margin-bottom: 12px; font-size: 24px; }
+  .spinner {
+    width: 46px; height: 46px; margin: 0 auto 18px; border: 4px solid #1e3a55;
+    border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #report-overlay { display: none; }
+  .report-shell {
+    width: min(1220px, 100%); max-height: 100%; display: flex; flex-direction: column;
+    background: #0d1524; border: 1px solid #334155; border-radius: 14px; overflow: hidden;
+    box-shadow: 0 24px 80px #0008;
+  }
+  .report-header, .report-footer { display: flex; align-items: center; gap: 12px; padding: 14px 18px; background: #111e32; }
+  .report-header { border-bottom: 1px solid #334155; }
+  .report-header h1 { font-size: 20px; }
+  .report-header .spacer, .report-footer .spacer { flex: 1; }
+  .report-content { overflow-y: auto; padding: 16px 18px 22px; }
+  .report-intro { color: var(--muted); line-height: 1.55; margin-bottom: 14px; }
+  .report-section { margin-top: 14px; padding: 13px; background: #111c2e; border: 1px solid var(--border); border-radius: 10px; }
+  .report-section h2 { font-size: 13px; color: #bae6fd; margin-bottom: 10px; text-transform: uppercase; letter-spacing: .04em; }
+  .report-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+  .report-metric { padding: 8px 10px; background: #091322; border-radius: 7px; border: 1px solid rgba(94,134,198,.15); }
+  .report-metric .label { color: var(--muted); font-size: 11px; line-height: 1.35; }
+  .report-metric .value { margin-top: 4px; font: 700 14px var(--mono); color: #f1f5f9; overflow-wrap: anywhere; }
+  .report-table { width: 100%; border-collapse: collapse; font: 11px var(--mono); }
+  .report-table th, .report-table td { padding: 7px; text-align: right; border-bottom: 1px solid #26364d; }
+  .report-table th:first-child, .report-table td:first-child { text-align: left; }
+  .report-table th { color: var(--muted); font-weight: 600; }
+  .report-features { display: flex; flex-wrap: wrap; gap: 7px; }
+  .report-footer { border-top: 1px solid #334155; color: var(--muted); }
+  @media (max-width: 850px) { .report-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .modal-screen { padding: 8px; } }
 </style>
 </head>
 <body>
@@ -206,7 +267,8 @@
   <div class="sep"></div>
 
   <button id="btn-play" class="primary">▶ Старт</button>
-  <button id="btn-reset">↺ Сброс</button>
+  <button id="btn-reset" title="Повторно рассчитать весь полёт">↺ Пересчёт</button>
+  <button id="btn-report" disabled title="Итоговые метрики полностью рассчитанной миссии">Подробный отчёт</button>
 
   <select id="sel-speed" title="Ускорение времени симуляции">
     <option value="1">1× (Реальное время)</option>
@@ -230,6 +292,9 @@
 
   <div class="sep"></div>
   <div class="chk-group">
+    <label title="Барометр BMP390 (25 Гц)"><input type="checkbox" id="chk-baro" checked> BMP390</label>
+    <label title="Магнитометр IST8310 (50 Гц)"><input type="checkbox" id="chk-mag" checked> IST8310</label>
+    <label title="Доплеровский радар (20 Гц)"><input type="checkbox" id="chk-doppler" checked> IWR6843</label>
     <label title="Визуальная одометрия (20 Гц)"><input type="checkbox" id="chk-vio"> VIO</label>
     <label title="Радиовысотомер (50 Гц)"><input type="checkbox" id="chk-ralt"> РВ</label>
     <label title="Коррекция по ориентирам"><input type="checkbox" id="chk-lm"> Ориентиры</label>
@@ -275,11 +340,12 @@
     <div id="hud-bottom">
       <div class="progress-panel">
         <div class="prog-header">
-          <span>МАРШРУТ МИССИИ (нажмите на маркер для прыжка)</span>
-          <span id="prog-text">0 / 5450 м (0%)</span>
+          <span>ТАЙМЛАЙН · перетащите ползунок или используйте ← →</span>
+          <span id="prog-text">00:00.0 · 0 м</span>
         </div>
         <div class="prog-track" id="prog-track">
           <div class="prog-fill" id="prog-fill"></div>
+          <input id="timeline" class="timeline-input" type="range" min="0" max="600" step="0.1" value="0" aria-label="Время полёта">
         </div>
       </div>
 
@@ -303,6 +369,19 @@
 
   <!-- Правая панель телеметрии -->
   <div id="sidebar">
+
+    <!-- 0. Единая сводка миссии -->
+    <div class="card">
+      <div class="card-head"><span id="mission-name">Миссия</span><span id="mission-result" class="pill pill-info">ГОТОВА</span></div>
+      <div class="kv-grid">
+        <div class="kv"><div class="k">Время</div><div class="v" id="sum-time">0.00 мин</div></div>
+        <div class="kv"><div class="k">Пройдено</div><div class="v" id="sum-distance">0 м</div></div>
+        <div class="kv"><div class="k">Макс. скорость</div><div class="v" id="sum-speed">0 м/с</div></div>
+        <div class="kv"><div class="k">Мин. AGL</div><div class="v" id="sum-agl">—</div></div>
+        <div class="kv"><div class="k">Израсходовано</div><div class="v" id="sum-energy">0 Вт·ч</div></div>
+        <div class="kv"><div class="k">Точность БИНС</div><div class="v" id="sum-nav">0 м</div></div>
+      </div>
+    </div>
 
     <!-- 1. Аккумулятор -->
     <div class="card">
@@ -403,8 +482,36 @@
   </div>
 </div>
 
+<div id="calculation-overlay" class="modal-screen">
+  <div class="calculation-box">
+    <div class="spinner" id="calculation-spinner"></div>
+    <h1 id="calculation-title">Полный расчёт симуляции</h1>
+    <p id="calculation-message">Вычисляются динамика БПЛА, показания датчиков, БИНС/EKF15, батарея и итоговая статистика. 3D-окно откроется только после завершения расчёта.</p>
+  </div>
+</div>
+
+<div id="report-overlay" class="modal-screen" role="dialog" aria-modal="true" aria-labelledby="report-title">
+  <div class="report-shell">
+    <div class="report-header">
+      <h1 id="report-title">Подробный отчёт миссии</h1>
+      <span class="spacer"></span>
+      <button id="report-close">Закрыть</button>
+    </div>
+    <div id="report-content" class="report-content"></div>
+    <div class="report-footer">
+      <span id="report-recording-info">Запись готова</span>
+      <span class="spacer"></span>
+      <button id="report-download">Скачать summary.json</button>
+      <button id="report-open" class="primary">Перейти к 3D-визуализации</button>
+    </div>
+  </div>
+</div>
+
+<script src="/mission_editor.js"></script>
+
 <!-- Загрузка Three.js: сначала локальный файл, затем CDN -->
 <script>
+  /** Последовательно загружает Three.js и сообщает об успехе или ошибке через Promise. */
   function loadScript(src) {
     return new Promise((resolve, reject) => {
       const s = document.createElement("script");
@@ -412,6 +519,7 @@
       document.head.appendChild(s);
     });
   }
+  /** Пробует локальный и CDN-источники Three.js, затем запускает просмотр готовой записи. */
   (async function bootstrapThree() {
     const urls = [
       "/three.min.js",
@@ -423,6 +531,7 @@
     }
     if (!window.THREE) {
       document.getElementById("offline-warn").style.display = "flex";
+      showCalculationError(new Error("Не удалось загрузить Three.js. Проверьте интернет или добавьте локальный three.min.js."));
       return;
     }
     initApp();
@@ -430,10 +539,180 @@
 </script>
 
 <script>
+// ==================== ЭКРАНЫ РАСЧЁТА И ПОДРОБНОГО ОТЧЁТА ====================
+let currentReportData = null;
+
+/** Экранирует текст миссии перед вставкой в HTML итогового отчёта. */
+function reportEscape(value) {
+  return String(value).replace(/[&<>"']/g, char => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  })[char]);
+}
+
+/** Форматирует числовую метрику с единицами и безопасно обрабатывает отсутствующие значения. */
+function reportNumber(value, digits = 2, unit = "") {
+  if (value === null || value === undefined || !Number.isFinite(Number(value))) return "—";
+  return `${Number(value).toFixed(digits)}${unit ? ` ${unit}` : ""}`;
+}
+
+/** Создаёт отдельную карточку подробного отчёта с подписью и значением. */
+function reportMetric(label, value) {
+  return `<div class="report-metric"><div class="label">${label}</div><div class="value">${reportEscape(value)}</div></div>`;
+}
+
+/** Объединяет карточки метрик в именованный раздел итогового отчёта. */
+function reportSection(title, metrics) {
+  return `<section class="report-section"><h2>${title}</h2><div class="report-grid">${metrics.map(([label, value]) => reportMetric(label, value)).join("")}</div></section>`;
+}
+
+/** Показывает все итоговые показатели, датчики, АКБ и таблицу удлинения манёвров. */
+function renderDetailedReport(data) {
+  currentReportData = data;
+  const s = data.statistics;
+  const b = s.battery;
+  const featureNames = {
+    barometer: "BMP390", magnetometer: "IST8310", doppler_radar: "IWR6843AOP",
+    vio: "VIO", radar_altimeter: "Радиовысотомер", landmark_correction: "Ориентиры",
+  };
+  const features = Object.entries(s.enabled_features).map(([key, enabled]) =>
+    `<span class="pill ${enabled ? "pill-ok" : "pill-info"}">${featureNames[key]}: ${enabled ? "ВКЛ" : "ОТКЛ"}</span>`
+  ).join("");
+  const events = s.events.length ? `
+    <table class="report-table"><thead><tr><th>Препятствие</th><th>Требуется</th><th>Фактически</th><th>Прямо, м</th><th>Обход, м</th></tr></thead><tbody>
+    ${s.events.map(event => `<tr><td>#${event.number} ${reportEscape(event.name)}</td><td>${reportNumber(event.required_extra_percent, 2, "%")}</td><td>${reportNumber(event.route_extra_percent, 3, "%")}</td><td>${reportNumber(event.direct_length_m, 2)}</td><td>${reportNumber(event.detour_length_m, 2)}</td></tr>`).join("")}
+    </tbody></table>` : "<p>На прямых участках контрольных точек препятствия не обнаружены.</p>";
+
+  document.getElementById("report-content").innerHTML = `
+    <p class="report-intro"><strong>${reportEscape(data.scene.name)}</strong><br>
+    Полёт рассчитан целиком с фиксированным seed ${data.seed}. Ниже — итоговые значения за всю миссию, аналогичные <code>res/summary.json</code>. Во время воспроизведения эти данные не пересчитываются.</p>
+    ${reportSection("Итог выполнения", [
+      ["Результат", s.failed ? "Миссия прервана" : s.completed ? "Успешно завершена" : "Не завершена"],
+      ["Причина", s.completion_reason || "—"],
+      ["Время полёта", `${reportNumber(s.flight_time_s, 3, "с")} (${reportNumber(s.flight_time_s / 60, 2, "мин")})`],
+      ["Записано кадров", data.frames_count],
+      ["Длительность расчёта", reportNumber(data.calculation_time_s, 2, "с")],
+      ["Период кадров", reportNumber(data.frame_period_s, 3, "с")],
+      ["Аварийный режим", s.failsafe_active ? "Да" : "Нет"],
+      ["ГНСС", "Отключена"],
+    ])}
+    ${reportSection("Маршрут, скорость и безопасность", [
+      ["Идеальный маршрут", reportNumber(s.ideal_route_length_m, 2, "м")],
+      ["Фактически пройдено", reportNumber(s.actual_route_length_m, 2, "м")],
+      ["Средняя скорость", reportNumber(s.mean_ground_speed_m_s, 3, "м/с")],
+      ["Максимальная скорость", reportNumber(s.max_ground_speed_m_s, 3, "м/с")],
+      ["СКО отклонения 3D", reportNumber(s.route_error_rms_m, 3, "м")],
+      ["Макс. отклонение 3D", reportNumber(s.route_error_max_m, 3, "м")],
+      ["СКО отклонения в горизонтали", reportNumber(s.horizontal_route_error_rms_m, 3, "м")],
+      ["Макс. командное ускорение", reportNumber(s.max_commanded_acceleration_m_s2, 3, "м/с²")],
+      ["Минимальная AGL", reportNumber(s.minimum_agl_m, 3, "м")],
+      ["Минимальная AGL на маршруте", reportNumber(s.minimum_en_route_agl_m, 3, "м")],
+      ["Входы в запретные зоны", s.no_fly_zone_violations],
+      ["Запас под мостом", reportNumber(s.bridge_deck_clearance_m, 3, "м")],
+      ["Мост пройден под пролётом", s.bridge_deck_clearance_m === null ? "Моста нет" : s.bridge_passed_under_deck ? "Да" : "Нет"],
+    ])}
+    ${reportSection("Точность БИНС / EKF15", [
+      ["СКО ошибки навигации", reportNumber(s.navigation_error_rms_m, 3, "м")],
+      ["Максимальная ошибка навигации", reportNumber(s.navigation_error_max_m, 3, "м")],
+      ["Финальная ошибка навигации", reportNumber(s.final_navigation_error_m, 3, "м")],
+      ["СКО ошибки BMP390", reportNumber(s.barometer_error_rms_m, 4, "м")],
+      ["СКО ошибки курса", reportNumber(s.heading_error_rms_deg, 3, "°")],
+      ["Макс. модуль ошибки курса", reportNumber(s.heading_error_max_abs_deg, 3, "°")],
+      ["Оценка смещения гироскопа", reportNumber(s.final_gyro_bias_estimate_deg_s, 4, "°/с")],
+      ["Оценка смещения акселерометра", reportNumber(s.final_accel_bias_estimate_m_s2, 4, "м/с²")],
+    ])}
+    <section class="report-section"><h2>Датчики и каналы коррекции</h2><div class="report-features">${features}</div><div class="report-grid" style="margin-top:10px">
+      ${[
+        ["Обновления скорости EKF", s.velocity_updates],
+        ["Отбраковано IST8310", s.magnetic_rejections],
+        ["Попытки привязки по карте", s.map_fix_attempts],
+        ["Успешные привязки", s.map_corrections],
+        ["Неудачные привязки", s.failed_map_fixes],
+        ["Недоступность VIO", reportNumber(s.vio_outage_s, 2, "с")],
+      ].map(([label, value]) => reportMetric(label, value)).join("")}
+    </div></section>
+    ${reportSection("Аккумулятор 4S LiPo", [
+      ["Начальный заряд", reportNumber(b.initial_soc_pct, 1, "%")],
+      ["Остаток заряда", reportNumber(b.soc_pct, 2, "%")],
+      ["Конечное напряжение", reportNumber(b.voltage_v, 2, "В")],
+      ["Конечный ток", reportNumber(b.current_a, 2, "А")],
+      ["Конечная мощность", reportNumber(b.power_w, 1, "Вт")],
+      ["Израсходовано", reportNumber(b.used_mah, 1, "мА·ч")],
+      ["Ёмкость", reportNumber(b.capacity_mah, 0, "мА·ч")],
+      ["Температура", reportNumber(b.temp_c, 2, "°C")],
+      ["Остаток энергии", reportNumber(b.energy_remaining_wh, 2, "Вт·ч")],
+      ["Израсходовано энергии", reportNumber(b.energy_used_wh, 2, "Вт·ч")],
+      ["Прогноз до разряда", reportNumber(b.remaining_min, 1, "мин")],
+      ["Прогноз до критического заряда", reportNumber(b.usable_min, 1, "мин")],
+      ["Резерв / критический", `${reportNumber(b.reserve_pct, 0, "%")} / ${reportNumber(b.critical_soc_pct, 0, "%")}`],
+      ["Статус", b.status],
+    ])}
+    <section class="report-section"><h2>Соответствие удлинения маршрута заданию</h2>${events}</section>`;
+  document.getElementById("report-recording-info").textContent =
+    `${data.frames_count} кадров · ${formatReportDuration(data.duration_s)} · расчёт ${data.calculation_time_s.toFixed(2)} с`;
+}
+
+/** Переводит секунды записи в читаемый формат MM:SS.s. */
+function formatReportDuration(seconds) {
+  const minutes = String(Math.floor(seconds / 60)).padStart(2, "0");
+  const secs = (seconds % 60).toFixed(1).padStart(4, "0");
+  return `${minutes}:${secs}`;
+}
+
+/** Открывает блокирующий экран на время полного серверного расчёта миссии. */
+function showCalculation(message = "Вычисляются динамика БПЛА, показания датчиков, БИНС/EKF15, батарея и итоговая статистика. 3D-окно откроется только после завершения расчёта.") {
+  document.getElementById("report-overlay").style.display = "none";
+  document.getElementById("calculation-overlay").style.display = "flex";
+  document.getElementById("calculation-spinner").style.display = "block";
+  document.getElementById("calculation-title").textContent = "Полный расчёт симуляции";
+  document.getElementById("calculation-message").textContent = message;
+}
+
+/** Останавливает экран загрузки и показывает причину невозможности расчёта. */
+function showCalculationError(error) {
+  document.getElementById("calculation-overlay").style.display = "flex";
+  document.getElementById("calculation-spinner").style.display = "none";
+  document.getElementById("calculation-title").textContent = "Не удалось рассчитать миссию";
+  document.getElementById("calculation-message").textContent = error.message || String(error);
+}
+
+/** Открывает итоговый отчёт и ставит воспроизведение на паузу. */
+function showReport(data) {
+  if (data) renderDetailedReport(data);
+  document.getElementById("calculation-overlay").style.display = "none";
+  document.getElementById("report-overlay").style.display = "flex";
+  window.dispatchEvent(new Event("report-opened"));
+}
+
+/** Скрывает отчёт и возвращает пользователя к готовой 3D-записи. */
+function closeReport() {
+  document.getElementById("report-overlay").style.display = "none";
+}
+
+document.getElementById("btn-report").onclick = () => showReport();
+document.getElementById("report-close").onclick = closeReport;
+document.getElementById("report-open").onclick = closeReport;
+document.getElementById("report-download").onclick = () => {
+  if (!currentReportData) return;
+  const blob = new Blob([JSON.stringify(currentReportData.statistics, null, 2)], { type: "application/json;charset=utf-8" });
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = "summary.json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+};
+
 // ==================== ГЛАВНОЕ ПРИЛОЖЕНИЕ ====================
+/** Запрашивает готовый расчёт, показывает отчёт и создаёт только 3D-просмотр записанных кадров. */
 async function initApp() {
-  const initResp = await fetch("/api/init");
-  const initData = await initResp.json();
+  let initData;
+  try {
+    const initResp = await fetch("/api/init");
+    initData = await initResp.json();
+    if (!initResp.ok || initData.error) throw new Error(initData.error || `HTTP ${initResp.status}`);
+  } catch (error) {
+    showCalculationError(error);
+    return;
+  }
   const sceneData = initData.scene;
 
   // --- Состояние ---
@@ -444,6 +723,19 @@ async function initApp() {
   let lastPkt = initData.telemetry;
   let stepInFlight = false;
   let idealLength = sceneData.ideal_length_m;
+  let timelineMax = Math.max(0.1, initData.duration_s);
+  let timelineDragging = false;
+  let seekInFlight = false;
+  let queuedSeekTime = null;
+  let seekTimer = null;
+  let simulationRevision = 0;
+  const timeline = document.getElementById("timeline");
+  timeline.max = timelineMax.toFixed(3);
+  timeline.step = "any";
+  document.getElementById("mission-name").textContent = sceneData.name;
+  document.getElementById("btn-report").disabled = false;
+  showReport(initData);
+  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 
   // Буфер истории для осциллографа
   const HIST_MAX = 240;
@@ -472,6 +764,7 @@ async function initApp() {
   const enuToThree = (x, y, z) => new THREE.Vector3(x, z, -y);
 
   // --- 1. Рельеф местности ---
+  /** Строит триангулированную 3D-поверхность и цветовую высотную окраску из JSON рельефа. */
   function buildTerrain(t) {
     const { nx, ny, x, y, z } = t;
     const positions = new Float32Array(nx * ny * 3);
@@ -534,20 +827,31 @@ async function initApp() {
   }
   buildTerrain(sceneData.terrain);
 
-  // --- 2. Река в ущелье у моста (x = 4800 ± 140 м) ---
-  const waterY = sceneData.bridge_terrain_z + 5.5;
-  const waterMesh = new THREE.Mesh(
-    new THREE.PlaneGeometry(280, 840),
-    new THREE.MeshStandardMaterial({
-      color: 0x0284c7, emissive: 0x03243b, roughness: 0.25, metalness: 0.35,
-      transparent: true, opacity: 0.78
-    })
-  );
-  waterMesh.rotation.x = -Math.PI / 2;
-  waterMesh.position.set(4800, waterY, 0);
-  scene.add(waterMesh);
+  // --- 2. Вода и речные долины мостов ---
+  for (const water of sceneData.water || []) {
+    const waterMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(280, 840),
+      new THREE.MeshStandardMaterial({
+        color: 0x0284c7, emissive: 0x03243b, roughness: 0.25, metalness: 0.35,
+        transparent: true, opacity: 0.78
+      })
+    );
+    waterMesh.rotation.x = -Math.PI / 2;
+    waterMesh.position.set(water.x, water.z, -water.y);
+    scene.add(waterMesh);
+  }
 
   // --- 3. Препятствия и 3D-мост ---
+  /** Находит относительное положение препятствия на маршруте для его маркера. */
+  function routeFractionAt(x, y) {
+    let best = 0, bestDistance = Infinity;
+    sceneData.route.forEach((point, index) => {
+      const distance = Math.hypot(point.x - x, point.y - y);
+      if (distance < bestDistance) { bestDistance = distance; best = index; }
+    });
+    return best / Math.max(1, sceneData.route.length - 1);
+  }
+  /** Создаёт 3D-запретные зоны, мосты, препятствия, маркеры и пункты быстрых переходов. */
   function buildObstacles() {
     const selJump = document.getElementById("sel-jump");
     const track = document.getElementById("prog-track");
@@ -562,7 +866,7 @@ async function initApp() {
       // Маркер на шкале прогресса
       const dot = document.createElement("div");
       dot.className = "obs-dot" + (o.kind === "bridge" ? " bridge" : o.kind === "no_fly" ? " nofly" : "");
-      dot.style.left = `${(o.x / 5450) * 100}%`;
+      dot.style.left = `${routeFractionAt(o.x, o.y) * 100}%`;
       dot.title = `#${o.number} ${o.name} (нажмите для перехода)`;
       dot.onclick = () => jumpToObstacle(o.number);
       track.appendChild(dot);
@@ -584,42 +888,37 @@ async function initApp() {
         ring.position.set(o.x, o.terrain_z + 60, -o.y);
         scene.add(ring);
       } else if (o.kind === "bridge") {
-        // 3D-модель стального моста (нижняя плоскость строго на bridge_deck_m)
-        const deckY = sceneData.bridge_deck_m;
+        const deckY = o.terrain_z + o.deck_agl_m;
         const deckThickness = 2.6;
         const deck = new THREE.Mesh(
           new THREE.BoxGeometry(70, deckThickness, 340),
           new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.65, roughness: 0.35 })
         );
-        deck.position.set(4800, deckY + deckThickness / 2, 0);
+        deck.position.set(o.x, deckY + deckThickness / 2, -o.y);
         scene.add(deck);
-
-        // Боковые фермы моста
         const trussMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.7, roughness: 0.3, wireframe: true });
         for (const dx of [-34, 34]) {
           const truss = new THREE.Mesh(new THREE.BoxGeometry(1.4, 11, 340), trussMat);
-          truss.position.set(4800 + dx, deckY + deckThickness + 5.5, 0);
+          truss.position.set(o.x + dx, deckY + deckThickness + 5.5, -o.y);
           scene.add(truss);
         }
-        // Опоры моста по краям русла
         const pierMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.85 });
         for (const pz of [-95, 95]) {
           const pier = new THREE.Mesh(new THREE.BoxGeometry(58, 55, 10), pierMat);
-          pier.position.set(4800, deckY - 27.5, pz);
+          pier.position.set(o.x, deckY - 27.5, -o.y + pz);
           scene.add(pier);
         }
-        // Кольцо зоны магнитной аномалии моста (R=70 м)
         const magRing = new THREE.Mesh(
           new THREE.RingGeometry(68, 72, 48),
           new THREE.MeshBasicMaterial({ color: 0xa855f7, transparent: true, opacity: 0.45, side: THREE.DoubleSide })
         );
         magRing.rotation.x = -Math.PI / 2;
-        magRing.position.set(4800, waterY + 1.5, 0);
+        magRing.position.set(o.x, o.terrain_z + 7, -o.y);
         scene.add(magRing);
       } else {
         // Препятствия 2–7 (конус/цилиндр-ориентир)
         const color = o.kind === "vertical" ? 0xf59e0b : 0x38bdf8;
-        const height = o.kind === "vertical" ? 68 : 48;
+        const height = o.height_m;
         const mesh = new THREE.Mesh(
           new THREE.CylinderGeometry(o.radius_m * 0.45, o.radius_m * 0.85, height, 18),
           new THREE.MeshStandardMaterial({ color, transparent: true, opacity: 0.28, roughness: 0.6 })
@@ -641,8 +940,16 @@ async function initApp() {
   routeLine.computeLineDistances();
   scene.add(routeLine);
 
+  const controlPointMaterial = new THREE.MeshBasicMaterial({ color: 0x86efac });
+  for (const point of sceneData.control_points || []) {
+    const marker = new THREE.Mesh(new THREE.SphereGeometry(3.2, 10, 8), controlPointMaterial);
+    marker.position.copy(enuToThree(point.x, point.y, point.z ?? point.agl ?? 0));
+    scene.add(marker);
+  }
+
   // Живые траектории (Истина и БИНС)
   const MAX_TRAIL = 14000;
+  /** Выделяет буфер Three.js для истинной или оценённой БИНС траектории. */
   function createDynamicTrail(color) {
     const arr = new Float32Array(MAX_TRAIL * 3);
     const geo = new THREE.BufferGeometry();
@@ -655,6 +962,7 @@ async function initApp() {
   const trueTrail = createDynamicTrail(0xef4444);
   const estTrail = createDynamicTrail(0x22d3ee);
 
+  /** Добавляет записанную координату ENU в выбранную линию траектории. */
   function pushTrailPt(trail, x, y, z) {
     if (trail.count >= MAX_TRAIL) return;
     const i = trail.count * 3;
@@ -663,6 +971,7 @@ async function initApp() {
     trail.geo.setDrawRange(0, trail.count);
     trail.geo.attributes.position.needsUpdate = true;
   }
+  /** Очищает обе линии перед восстановлением истории выбранного кадра. */
   function clearTrails() {
     trueTrail.count = 0; trueTrail.geo.setDrawRange(0, 0);
     estTrail.count = 0; estTrail.geo.setDrawRange(0, 0);
@@ -783,6 +1092,7 @@ async function initApp() {
 
   // --- Отрисовка PFD (Авиагоризонт) ---
   const pfdCtx = document.getElementById("pfd-canvas").getContext("2d");
+  /** Рисует авиагоризонт, курс, скорость и AGL по записанной телеметрии. */
   function drawPFD(pkt) {
     const ctx = pfdCtx, w = 186, h = 186, cx = w / 2, cy = h / 2;
     const rollRad = (pkt.true.roll || 0) * Math.PI / 180;
@@ -862,6 +1172,7 @@ async function initApp() {
 
   // --- Отрисовка живого осциллографа ---
   const scopeCtx = document.getElementById("scope-canvas").getContext("2d");
+  /** Строит выбранный осциллограф ошибок, магнитного поля, высоты или мощности. */
   function drawScope() {
     const ctx = scopeCtx, w = 380, h = 138;
     ctx.clearRect(0, 0, w, h);
@@ -948,6 +1259,7 @@ async function initApp() {
   }
 
   // --- Обновление всех виджетов из пакета телеметрии ---
+  /** Добавляет записанные события в бортовой журнал с ограничением его размера. */
   function appendEvents(events) {
     if (!events || !events.length) return;
     const box = document.getElementById("event-log");
@@ -962,6 +1274,28 @@ async function initApp() {
     while (box.children.length > 60) box.removeChild(box.lastChild);
   }
 
+  /** Форматирует время полёта для ползунка и нижней подписи. */
+  function formatTimelineTime(seconds) {
+    const safeSeconds = Math.max(0, Number(seconds) || 0);
+    const minutes = String(Math.floor(safeSeconds / 60)).padStart(2, "0");
+    const secs = (safeSeconds % 60).toFixed(1).padStart(4, "0");
+    return `${minutes}:${secs}`;
+  }
+
+  /** Синхронизирует ползунок с кадром записи без изменения состояния симуляции. */
+  function updateTimeline(pkt) {
+    timeline.max = timelineMax.toFixed(3);
+    if (!timelineDragging && queuedSeekTime === null) timeline.value = Math.min(pkt.t, timelineMax);
+    const displayedTime = timelineDragging || queuedSeekTime !== null ? Number(timeline.value) : pkt.t;
+    const progress = Math.max(0, Math.min(100, displayedTime / timelineMax * 100));
+    document.getElementById("prog-fill").style.width = `${progress}%`;
+    document.getElementById("prog-text").textContent =
+      `${formatTimelineTime(displayedTime)} / ${formatTimelineTime(timelineMax)} · ` +
+      `${pkt.mission_stats.distance_m.toFixed(0)} / ${idealLength.toFixed(0)} м`;
+    timeline.title = formatTimelineTime(Number(timeline.value));
+  }
+
+  /** Применяет готовый кадр к 3D, HUD, датчикам, графикам и статистике; физика не вызывается. */
   function applyTelemetry(pkt, rebuildTrail = false) {
     lastPkt = pkt;
 
@@ -1021,26 +1355,43 @@ async function initApp() {
       `T+ ${mm}:${ss} · X: ${pkt.true.x.toFixed(0)} м · Y: ${pkt.true.y.toFixed(0)} м · AGL: ${pkt.true.agl.toFixed(1)} м`;
 
     const magBadge = document.getElementById("hud-mag-badge");
-    if (pkt.sensors.mag.accepted) {
+    if (!pkt.features.magnetometer) {
+      magBadge.className = "pill pill-info"; magBadge.textContent = "КОМПАС ОТКЛ";
+    } else if (pkt.sensors.mag.accepted) {
       magBadge.className = "pill pill-ok"; magBadge.textContent = "КОМПАС OK";
     } else {
       magBadge.className = "pill pill-err"; magBadge.textContent = "АНОМАЛИЯ МОСТА · КОМПАС ОТБРАКОВАН";
     }
     document.getElementById("hud-water-badge").style.display = pkt.env.over_water ? "inline-block" : "none";
 
-    const progPct = Math.max(0, Math.min(100, (pkt.true.x / 5450) * 100));
-    document.getElementById("prog-fill").style.width = `${progPct.toFixed(1)}%`;
-    document.getElementById("prog-text").textContent =
-      `${pkt.mission_stats.distance_m.toFixed(0)} / ${idealLength.toFixed(0)} м (${progPct.toFixed(0)}%)`;
+    updateTimeline(pkt);
 
-    // 3. Батарея
+    // 3. Сводка миссии
+    document.getElementById("sum-time").textContent = `${(pkt.t / 60).toFixed(2)} мин`;
+    document.getElementById("sum-distance").textContent = `${pkt.mission_stats.distance_m.toFixed(0)} м`;
+    document.getElementById("sum-speed").textContent = `${pkt.mission_stats.max_speed_m_s.toFixed(1)} м/с`;
+    document.getElementById("sum-agl").textContent = `${pkt.mission_stats.min_agl.toFixed(1)} м`;
+    document.getElementById("sum-energy").textContent = `${pkt.battery.energy_used_wh.toFixed(2)} Вт·ч`;
+    document.getElementById("sum-nav").textContent = `${pkt.errors.nav_rms.toFixed(2)} м`;
+    const result = document.getElementById("mission-result");
+    if (pkt.completed) {
+      result.className = pkt.failed ? "pill pill-err" : "pill pill-ok";
+      result.textContent = pkt.failed ? "ПРЕРВАНА" : "ЗАВЕРШЕНА";
+      result.title = pkt.completion_reason;
+    } else if (pkt.failsafe_active) {
+      result.className = "pill pill-err"; result.textContent = "ПОСАДКА";
+    } else {
+      result.className = "pill pill-info"; result.textContent = pkt.t > 0 ? "В ПОЛЁТЕ" : "ГОТОВА";
+    }
+
+    // 4. Батарея
     const b = pkt.battery;
-    const bCol = b.soc_pct > 40 ? "var(--ok)" : b.soc_pct > 20 ? "var(--warn)" : "var(--err)";
+    const bCol = b.status === "normal" || b.status === "warning" ? "var(--ok)" : b.status === "reserve" ? "var(--warn)" : "var(--err)";
     document.getElementById("bat-soc").textContent = `${b.soc_pct.toFixed(1)}%`;
     document.getElementById("bat-soc").style.color = bCol;
     document.getElementById("bat-fill").style.width = `${b.soc_pct}%`;
     document.getElementById("bat-fill").style.background = bCol;
-    document.getElementById("bat-rem").textContent = `~${b.remaining_min.toFixed(1)} мин`;
+    document.getElementById("bat-rem").textContent = `~${b.usable_min.toFixed(1)} мин до посадки`;
     document.getElementById("bat-v").textContent = `${b.voltage_v.toFixed(2)} В`;
     document.getElementById("bat-a").textContent = `${b.current_a.toFixed(1)} А`;
     document.getElementById("bat-w").textContent = `${b.power_w.toFixed(0)} Вт`;
@@ -1059,10 +1410,14 @@ async function initApp() {
     const sig3xy = 3 * Math.hypot(pkt.est.sigma_x, pkt.est.sigma_y);
     document.getElementById("ekf-sig").textContent = `±${sig3xy.toFixed(1)} м`;
     const bc = pkt.mission_stats.bridge_clearance_m;
-    document.getElementById("stat-bridge").textContent = bc == null ? "впереди" : `${bc.toFixed(2)} м`;
+    document.getElementById("stat-bridge").textContent = bc == null ? (sceneData.water?.length ? "впереди" : "нет моста") : `${bc.toFixed(2)} м`;
 
     const safeEl = document.getElementById("stat-safety");
-    if (pkt.mission_stats.no_fly_violations > 0) {
+    if (pkt.failed) {
+      safeEl.className = "pill pill-err"; safeEl.textContent = "МИССИЯ ПРЕРВАНА";
+    } else if (pkt.failsafe_active) {
+      safeEl.className = "pill pill-warn"; safeEl.textContent = "АВАРИЙНАЯ ПОСАДКА";
+    } else if (pkt.mission_stats.no_fly_violations > 0) {
       safeEl.className = "pill pill-err"; safeEl.textContent = `НАРУШЕНИЙ: ${pkt.mission_stats.no_fly_violations}`;
     } else {
       safeEl.className = "pill pill-ok"; safeEl.textContent = "0 НАРУШЕНИЙ";
@@ -1076,16 +1431,18 @@ async function initApp() {
       `f: [${imu.fx.toFixed(2)}, ${imu.fy.toFixed(2)}, ${imu.fz.toFixed(2)}] м/с²`;
 
     const baro = pkt.sensors.baro;
-    document.getElementById("baro-temp").textContent = `${baro.temp_c.toFixed(1)} °C`;
-    document.getElementById("baro-val").textContent =
-      `H: ${baro.alt_m.toFixed(1)} м (Δ ${baro.err_m >= 0 ? "+" : ""}${baro.err_m.toFixed(2)} м) · P: ${baro.pressure_pa.toFixed(0)} Па`;
+    document.getElementById("baro-temp").textContent = pkt.features.barometer ? `${baro.temp_c.toFixed(1)} °C` : "ОТКЛЮЧЕН";
+    document.getElementById("baro-val").textContent = pkt.features.barometer
+      ? `H: ${baro.alt_m.toFixed(1)} м (Δ ${baro.err_m >= 0 ? "+" : ""}${baro.err_m.toFixed(2)} м) · P: ${baro.pressure_pa.toFixed(0)} Па`
+      : "Барометрическая коррекция высоты отключена";
 
     const mag = pkt.sensors.mag;
     const ms = document.getElementById("mag-status");
-    ms.className = mag.accepted ? "pill pill-ok" : "pill pill-err";
-    ms.textContent = mag.accepted ? "ПРИНЯТ" : "ОТБРАКОВАН";
-    document.getElementById("mag-val").textContent =
-      `Курс: ${mag.heading_deg.toFixed(1)}° · |B|: ${mag.field_ut.toFixed(1)} мкТл · Отбр: ${mag.rejections}`;
+    ms.className = !pkt.features.magnetometer ? "pill pill-info" : mag.accepted ? "pill pill-ok" : "pill pill-err";
+    ms.textContent = !pkt.features.magnetometer ? "ОТКЛ" : mag.accepted ? "ПРИНЯТ" : "ОТБРАКОВАН";
+    document.getElementById("mag-val").textContent = pkt.features.magnetometer
+      ? `Курс: ${mag.heading_deg.toFixed(1)}° · |B|: ${mag.field_ut.toFixed(1)} мкТл · Отбр: ${mag.rejections}`
+      : "Курс вычисляется гироскопом без магнитной коррекции";
     const magPos = Math.max(0, Math.min(98, (mag.field_ut / 100) * 100));
     const needle = document.getElementById("mag-needle");
     needle.style.left = `${magPos}%`;
@@ -1093,11 +1450,11 @@ async function initApp() {
 
     const rad = pkt.sensors.radar;
     const rs = document.getElementById("rad-surf");
-    rs.className = rad.over_water ? "pill pill-warn" : "pill pill-info";
-    rs.textContent = rad.over_water ? "ВОДА (σ=0.25)" : "ЗЕМЛЯ (σ=0.08)";
-    document.getElementById("rad-val").innerHTML =
-      `V: ${rad.speed_m_s.toFixed(2)} м/с · |f_D|: ${rad.mean_freq_hz.toFixed(0)} Гц · EKF: ${rad.updates}<br>` +
-      `Лучи: [${rad.beams.map(v => v.toFixed(1)).join(", ")}] м/с`;
+    rs.className = !pkt.features.doppler_radar ? "pill pill-info" : rad.over_water ? "pill pill-warn" : "pill pill-info";
+    rs.textContent = !pkt.features.doppler_radar ? "ОТКЛ" : rad.over_water ? "ВОДА (σ=0.25)" : "ЗЕМЛЯ (σ=0.08)";
+    document.getElementById("rad-val").innerHTML = pkt.features.doppler_radar
+      ? `V: ${rad.speed_m_s.toFixed(2)} м/с · |f_D|: ${rad.mean_freq_hz.toFixed(0)} Гц · EKF: ${rad.updates}<br>Лучи: [${rad.beams.map(v => v.toFixed(1)).join(", ")}] м/с`
+      : "Доплеровская коррекция скорости отключена";
 
     const opt = pkt.sensors.opt, f = pkt.features;
     document.getElementById("opt-val").textContent =
@@ -1120,15 +1477,21 @@ async function initApp() {
     if (hist.length > HIST_MAX) hist.shift();
     drawPFD(pkt);
     drawScope();
-    appendEvents(pkt.events);
+    if (rebuildTrail && pkt.all_events) {
+      document.getElementById("event-log").innerHTML = "";
+      appendEvents(pkt.all_events);
+    } else {
+      appendEvents(pkt.events);
+    }
 
-    if (pkt.completed && playing) {
+    if (pkt.completed) {
       playing = false;
       document.getElementById("btn-play").textContent = "▶ Повторить";
     }
   }
 
   // --- Кнопки и события UI ---
+  /** Переключает следящую, FPV, орбитальную или верхнюю камеру. */
   function setCamMode(mode) {
     camMode = mode;
     document.querySelectorAll("#cam-buttons button").forEach(b => {
@@ -1154,46 +1517,154 @@ async function initApp() {
   document.getElementById("chk-ellipsoid").onchange = e => { covEllipsoid.visible = e.target.checked; };
   document.getElementById("chk-beams").onchange = e => { radarBeamsGroup.visible = e.target.checked; };
 
+  /** Считывает переключатели датчиков для нового полного пересчёта записи. */
   function currentFeatures() {
     return {
+      barometer: document.getElementById("chk-baro").checked,
+      magnetometer: document.getElementById("chk-mag").checked,
+      doppler_radar: document.getElementById("chk-doppler").checked,
       vio: document.getElementById("chk-vio").checked,
       radar_altimeter: document.getElementById("chk-ralt").checked,
       landmark_correction: document.getElementById("chk-lm").checked,
     };
   }
-  for (const id of ["chk-vio", "chk-ralt", "chk-lm"]) {
-    document.getElementById(id).onchange = async () => {
-      const r = await fetch("/api/features", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(currentFeatures())
-      });
-      applyTelemetry(await r.json());
-    };
+  for (const id of ["chk-baro", "chk-mag", "chk-doppler", "chk-vio", "chk-ralt", "chk-lm"]) {
+    document.getElementById(id).onchange = resetSim;
   }
 
-  async function resetSim() {
+  /** Останавливает только воспроизведение и обновляет текст кнопки запуска. */
+  function pauseSimulation() {
     playing = false;
-    document.getElementById("btn-play").textContent = "▶ Старт";
+    document.getElementById("btn-play").textContent = lastPkt?.completed ? "▶ Повторить" : "▶ Старт";
+  }
+
+  /** Отменяет отложенные переходы и помечает устаревшими активные ответы. */
+  function cancelPendingSeek() {
+    clearTimeout(seekTimer);
+    queuedSeekTime = null;
+    simulationRevision++;
+  }
+
+  /** Показывает выбранное время во время перетаскивания до запроса кадра. */
+  function previewTimeline() {
+    const target = Number(timeline.value);
+    document.getElementById("prog-fill").style.width = `${target / timelineMax * 100}%`;
+    document.getElementById("prog-text").textContent =
+      `${formatTimelineTime(target)} / ${formatTimelineTime(timelineMax)} · отпустите для перехода`;
+    timeline.title = formatTimelineTime(target);
+  }
+
+  /** Ставит переход к записанному времени в очередь, сохраняя только последнюю цель. */
+  function queueSeek(target) {
+    if (!Number.isFinite(target)) return;
+    queuedSeekTime = Math.max(0, Math.min(target, timelineMax));
+    runSeekQueue();
+  }
+
+  /** Последовательно получает готовые кадры и защищает интерфейс от гонок запросов. */
+  async function runSeekQueue() {
+    if (seekInFlight) return;
+    seekInFlight = true;
+    const revision = simulationRevision;
+    const playButton = document.getElementById("btn-play");
+    playButton.disabled = true;
+    timeline.classList.add("seeking");
+    try {
+      while (queuedSeekTime !== null) {
+        const target = queuedSeekTime;
+        queuedSeekTime = null;
+        if (Math.abs(lastPkt.t - target) < 0.004) {
+          updateTimeline(lastPkt);
+          continue;
+        }
+        const r = await fetch("/api/seek", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ time_s: target })
+        });
+        const pkt = await r.json();
+        if (revision !== simulationRevision) return;
+        if (!r.ok || pkt.error) throw new Error(pkt.error || `Ошибка сервера: ${r.status}`);
+        hist.length = 0;
+        applyTelemetry(pkt, true);
+      }
+    } catch (error) {
+      queuedSeekTime = null;
+      if (revision === simulationRevision) {
+        appendEvents([{ t: lastPkt?.t || 0, level: "err", text: `Перемотка: ${error.message}` }]);
+      }
+    } finally {
+      seekInFlight = false;
+      playButton.disabled = false;
+      timeline.classList.remove("seeking");
+      if (revision === simulationRevision && lastPkt) updateTimeline(lastPkt);
+      if (queuedSeekTime !== null) runSeekQueue();
+    }
+  }
+
+  timeline.addEventListener("pointerdown", () => {
+    timelineDragging = true;
+    pauseSimulation();
+  });
+  timeline.addEventListener("input", () => {
+    pauseSimulation();
+    previewTimeline();
+    if (!timelineDragging) {
+      clearTimeout(seekTimer);
+      seekTimer = setTimeout(() => queueSeek(Number(timeline.value)), 150);
+    }
+  });
+  timeline.addEventListener("change", () => {
+    timelineDragging = false;
+    clearTimeout(seekTimer);
+    queueSeek(Number(timeline.value));
+  });
+  timeline.addEventListener("pointercancel", () => {
+    timelineDragging = false;
+    if (lastPkt) updateTimeline(lastPkt);
+  });
+
+  /** Запрашивает новый полный расчёт, сбрасывает 3D и показывает обновлённый подробный отчёт. */
+  async function resetSim() {
+    cancelPendingSeek();
+    pauseSimulation();
+    showCalculation("Пересчёт выполняется для новых seed и настроек датчиков. После него будет показан новый итоговый отчёт.");
+    document.getElementById("btn-play").disabled = true;
     document.getElementById("event-log").innerHTML = "";
     hist.length = 0;
     clearTrails();
-    const r = await fetch("/api/reset", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ seed: Number(document.getElementById("inp-seed").value) || 42, ...currentFeatures() })
-    });
-    const pkt = await r.json();
-    pushTrailPt(trueTrail, pkt.true.x, pkt.true.y, pkt.true.z);
-    pushTrailPt(estTrail, pkt.est.x, pkt.est.y, pkt.est.z);
-    applyTelemetry(pkt);
+    try {
+      const r = await fetch("/api/reset", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ seed: Number(document.getElementById("inp-seed").value) || 42, ...currentFeatures() })
+      });
+      const data = await r.json();
+      if (!r.ok || data.error) throw new Error(data.error || `HTTP ${r.status}`);
+      timelineMax = Math.max(0.1, data.duration_s);
+      timeline.step = "any";
+      const pkt = data.telemetry;
+      pushTrailPt(trueTrail, pkt.true.x, pkt.true.y, pkt.true.z);
+      pushTrailPt(estTrail, pkt.est.x, pkt.est.y, pkt.est.z);
+      applyTelemetry(pkt);
+      showReport(data);
+    } catch (error) {
+      showCalculationError(error);
+    } finally {
+      document.getElementById("btn-play").disabled = false;
+    }
   }
 
+  /** Переходит к заранее найденному сервером кадру подхода к препятствию. */
   async function jumpToObstacle(num) {
     if (!num) return;
+    cancelPendingSeek();
+    pauseSimulation();
+    const revision = simulationRevision;
     const r = await fetch("/api/jump", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ obstacle_number: Number(num) })
     });
     const pkt = await r.json();
+    if (revision !== simulationRevision) return;
     hist.length = 0;
     applyTelemetry(pkt, true);
     document.getElementById("sel-jump").value = "";
@@ -1201,18 +1672,27 @@ async function initApp() {
   document.getElementById("sel-jump").onchange = e => jumpToObstacle(e.target.value);
 
   document.getElementById("btn-reset").onclick = resetSim;
+  window.addEventListener("mission-editor-open", () => {
+    cancelPendingSeek();
+    pauseSimulation();
+  });
+  window.addEventListener("report-opened", pauseSimulation);
   document.getElementById("btn-play").onclick = async () => {
-    if (lastPkt && lastPkt.completed) await resetSim();
+    if (seekInFlight) return;
+    if (lastPkt && lastPkt.completed) {
+      queuedSeekTime = 0;
+      await runSeekQueue();
+    }
     playing = !playing;
     document.getElementById("btn-play").textContent = playing ? "⏸ Пауза" : "▶ Старт";
   };
 
-  // --- Цикл шагов симуляции (20 Гц опроса Python-движка) ---
+  // --- Цикл воспроизведения: браузер только запрашивает готовые кадры записи ---
   setInterval(async () => {
-    if (!playing || stepInFlight) return;
+    if (!playing || stepInFlight || seekInFlight || queuedSeekTime !== null) return;
     stepInFlight = true;
     try {
-      // 1 шаг = 0.005 с; 20 Гц => 10 шагов/тик = 1x реальное время
+      // Сервер переводит прежние единицы 0,005 с в индекс записанного кадра.
       const steps = Math.max(2, Math.round(10 * speedMult));
       const r = await fetch("/api/step", {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -1228,6 +1708,7 @@ async function initApp() {
   // --- Главный цикл 60 FPS WebGL (вращение винтов + плавная камера) ---
   const camTargetPos = new THREE.Vector3();
   const camDesired = new THREE.Vector3();
+  /** Выполняет только рендеринг, плавную камеру и вращение винтов по готовому состоянию. */
   function animate() {
     requestAnimationFrame(animate);
 

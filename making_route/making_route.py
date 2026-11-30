@@ -1,3 +1,11 @@
+"""Подготовка сглаженного маршрута DJI Mavic 3 Pro по CSV с опорными точками.
+
+Скрипт использует монотонную PCHIP-интерполяцию, пересчитывает параметризацию по
+длине дуги, снижает скорость на манёврах и экспортирует координаты по времени. Он
+самостоятелен и не участвует в работе 3D-станции; результаты предназначены для
+анализа исходного маршрута и построения графиков X(t), Y(t), Z(t).
+"""
+
 import numpy as np
 import pandas as pd
 from scipy.interpolate import PchipInterpolator
@@ -15,7 +23,7 @@ class RouteBuilder:
         cruise_altitude: float = 50.0,  # высота полета
         transition_dist: float = 150.0,  # дистанция плавного торможения
     ):
-
+        """Сохраняет скоростные и высотные настройки и сразу строит внутреннюю траекторию."""
         self.input_csv = input_csv
         self.v_cruise = v_cruise
         self.v_maneuver = v_maneuver
@@ -142,6 +150,7 @@ class RouteBuilder:
 
 
 def main():
+    """Запускает построение маршрута, экспорт CSV/PNG и печать основных характеристик."""
     input_csv = "Маршрут ЛА.csv"
     output_csv = "trajectory_mavic3pro.csv"
     output_png = "coordinates_vs_time.png"

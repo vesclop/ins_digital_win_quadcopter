@@ -1,7 +1,15 @@
-"""Локальный сервер 3D-станции визуализации цифрового двойника БПЛА в реальном времени."""
+"""Локальный сервер предрасчёта, подробной статистики и 3D-воспроизведения БПЛА.
+
+Порядок работы принципиален: при инициализации или смене настроек полностью
+выполняются физика, БИНС/EKF15, модели датчиков и батарея. Затем формируется итоговый
+отчёт, аналогичный ``res/summary.json``. Браузер получает готовую запись с частотой
+20 Гц; play, пауза, таймлайн и прыжки к препятствиям лишь выбирают сохранённые кадры.
+Сервер также предоставляет редактору CRUD-подобные операции для JSON-миссий.
+"""
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import sys
@@ -19,13 +27,14 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from configuration import SimulationFeatures
-from mission import Mission
+from mission import Mission, default_mission_config
 from navigation import rotation_matrix_from_quaternion
 from sensors import angle_error_deg
 from uav import FlightSimulation
 
 
 def safe_float(value: Any) -> float | None:
+    """Преобразует значение в JSON-совместимое число, заменяя NaN, бесконечность и ошибки на None."""
     try:
         f = float(value)
     except (TypeError, ValueError):
@@ -44,112 +53,26 @@ def euler_from_quaternion_frd_to_enu(q: np.ndarray) -> tuple[float, float, float
     return roll, pitch, yaw
 
 
-class BatteryModel:
-    """Физическая модель 4S LiPo АКБ (5000 мА·ч, 77 Вт·ч, 15.4 В номинал, класс Mavic 3 Pro)."""
-
-    def __init__(self) -> None:
-        self.capacity_mah = 5000.0
-        self.nominal_voltage_v = 15.4
-        self.energy_wh_total = 77.0
-        self.energy_j_total = self.energy_wh_total * 3600.0
-        self.energy_j_remaining = self.energy_j_total
-        self.used_mah = 0.0
-        self.mass_kg = 0.958
-        self.gravity = 9.80665
-        self.hover_power_w = 98.0
-        self.avionics_power_w = 14.0  # БИНС + радар IWR6843AOP + вычислитель
-        self.internal_resistance_ohm = 0.045
-        self.temp_c = 22.0
-        self.power_w = self.hover_power_w + self.avionics_power_w
-        self.voltage_v = 16.65
-        self.current_a = self.power_w / self.voltage_v
-        self.avg_power_w = self.power_w
-        self.prev_velocity = np.zeros(3)
-
-    @staticmethod
-    def _ocv_from_soc(soc: float) -> float:
-        """Кривая ЭДС 4S LiPo (от 16.8 В при 100% до 13.2 В при 0%)."""
-        s = max(0.0, min(1.0, soc))
-        # Характерное плато LiPo в диапазоне 20–85% + спад на краях
-        return (
-            13.2
-            + 2.25 * (s ** 0.35)
-            + 0.75 * s
-            + 0.60 * (s ** 4)
-        )
-
-    def update(
-        self,
-        ground_velocity: np.ndarray,
-        wind_velocity: np.ndarray,
-        dt: float,
-        ambient_temp_c: float,
-    ) -> None:
-        airspeed_vec = ground_velocity - wind_velocity
-        airspeed = float(np.linalg.norm(airspeed_vec))
-        vz = float(ground_velocity[2])
-        accel = float(np.linalg.norm((ground_velocity - self.prev_velocity) / max(dt, 1e-4)))
-        self.prev_velocity = ground_velocity.copy()
-
-        # Мощность несущих винтов: висение + профиль/сопротивление + набор высоты + манёвр
-        drag_power = 0.032 * (airspeed ** 3) + 0.45 * airspeed
-        if vz >= 0.0:
-            climb_power = self.mass_kg * self.gravity * vz / 0.58
-        else:
-            climb_power = max(-0.32 * self.hover_power_w, 0.35 * self.mass_kg * self.gravity * vz)
-        maneuver_power = min(35.0, 1.8 * (accel ** 2))
-
-        rotor_power = max(0.65 * self.hover_power_w, self.hover_power_w + drag_power + climb_power + maneuver_power)
-        self.power_w = rotor_power + self.avionics_power_w
-
-        soc = self.energy_j_remaining / self.energy_j_total
-        v_ocv = self._ocv_from_soc(soc)
-        disc = max(0.0, v_ocv * v_ocv - 4.0 * self.internal_resistance_ohm * self.power_w)
-        self.current_a = (v_ocv - math.sqrt(disc)) / (2.0 * self.internal_resistance_ohm)
-        self.voltage_v = max(12.4, v_ocv - self.current_a * self.internal_resistance_ohm)
-
-        # Расход энергии и заряда
-        joule_loss_w = (self.current_a ** 2) * self.internal_resistance_ohm
-        self.energy_j_remaining = max(0.0, self.energy_j_remaining - (self.power_w + joule_loss_w) * dt)
-        self.used_mah += self.current_a * (dt / 3.6)
-
-        # Плавное сглаживание средней мощности для прогноза остатка полёта
-        alpha = min(1.0, dt / 4.0)
-        self.avg_power_w += alpha * (self.power_w - self.avg_power_w)
-
-        # Тепловая модель АКБ
-        target_temp = ambient_temp_c + 4.5 + 2.4 * joule_loss_w
-        self.temp_c += (target_temp - self.temp_c) * (dt / 55.0)
-
-    def as_dict(self) -> dict[str, float]:
-        soc_pct = 100.0 * self.energy_j_remaining / self.energy_j_total
-        rem_min = (self.energy_j_remaining / max(self.avg_power_w, 1.0)) / 60.0
-        return {
-            "soc_pct": round(soc_pct, 2),
-            "voltage_v": round(self.voltage_v, 2),
-            "current_a": round(self.current_a, 2),
-            "power_w": round(self.power_w, 1),
-            "used_mah": round(self.used_mah, 1),
-            "capacity_mah": self.capacity_mah,
-            "temp_c": round(self.temp_c, 1),
-            "remaining_min": round(rem_min, 1),
-        }
-
-
 class LiveTwinSimulation(FlightSimulation):
-    """Расширение FlightSimulation для потоковой 3D-визуализации без изменения математики."""
+    """Расширение FlightSimulation для формирования записи телеметрии и событий.
+
+    Класс меняет только сбор данных, не математику полёта. Все его шаги выполняются
+    на этапе предрасчёта; готовые пакеты затем используются без повторного расчёта.
+    """
 
     def __init__(
         self,
         seed: int = 42,
         dt: float = 0.005,
         features: SimulationFeatures | None = None,
+        mission: Mission | None = None,
     ):
+        """Создаёт физический расчёт и дополнительные накопители телеметрии, событий и метрик записи."""
         self.last_imu_reading = None
-        self.battery = BatteryModel()
         self.pending_events: list[dict[str, Any]] = []
+        self.event_history: list[dict[str, Any]] = []
 
-        # Накопительные метрики в реальном времени
+        # Накопительные метрики, вычисляемые один раз при формировании записи.
         self._err_sq_sum = 0.0
         self._route_err_sq_sum = 0.0
         self._err_samples = 0
@@ -157,6 +80,7 @@ class LiveTwinSimulation(FlightSimulation):
         self.route_err_max_m = 0.0
         self.actual_distance_m = 0.0
         self.no_fly_violations = 0
+        self.max_ground_speed_m_s = 0.0
         self.min_en_route_agl = float("inf")
         self.bridge_crossed = False
         self.bridge_clearance_m: float | None = None
@@ -168,65 +92,70 @@ class LiveTwinSimulation(FlightSimulation):
         self._prev_failed_fixes = 0
         self._prev_pos = None
 
-        super().__init__(seed=seed, dt=dt, features=features)
+        super().__init__(seed=seed, dt=dt, features=features, mission=mission)
         self._prev_pos = self.true_position.copy()
         self._prev_label = self.mission.waypoints[self.target_index].label
 
-        orig_imu_read = self.imu.read
-
-        def _wrapped_imu(true_omega, true_sf, temp_c):
-            reading = orig_imu_read(true_omega, true_sf, temp_c)
-            self.last_imu_reading = reading
-            return reading
-
-        self.imu.read = _wrapped_imu
         self._push_event("info", "Система БИНС/EKF15 инициализирована. ГНСС отключена. Взлёт!")
 
     def _push_event(self, level: str, text: str) -> None:
-        self.pending_events.append({
+        """Добавляет событие и в очередь текущего кадра, и в полную историю для перемотки."""
+        event = {
             "t": round(self.time_s, 1),
             "level": level,
             "text": text,
-        })
+        }
+        self.pending_events.append(event)
+        self.event_history.append(event)
 
     def _point_route_error(self, pos: np.ndarray) -> float:
+        """Находит трёхмерное расстояние от позиции до ближайшего сегмента идеального маршрута."""
         route = self.mission.route_array
-        best = float("inf")
-        for start, end in zip(route[:-1], route[1:]):
-            seg = end - start
-            denom = float(seg @ seg)
-            if denom == 0.0:
-                continue
-            frac = max(0.0, min(1.0, float((pos - start) @ seg) / denom))
-            d = float(np.linalg.norm(pos - (start + frac * seg)))
-            if d < best:
-                best = d
-        return best
+        starts = route[:-1]
+        segments = route[1:] - starts
+        denominators = np.einsum("ij,ij->i", segments, segments)
+        valid = denominators > 1e-9
+        if not np.any(valid):
+            return 0.0
+        starts = starts[valid]
+        segments = segments[valid]
+        denominators = denominators[valid]
+        fractions = np.clip(((pos - starts) * segments).sum(axis=1) / denominators, 0.0, 1.0)
+        closest = starts + fractions[:, None] * segments
+        return float(np.linalg.norm(pos - closest, axis=1).min())
 
     def step(self) -> bool:
+        """Выполняет физический шаг при предрасчёте и регистрирует этапы, аномалии, мост и результат."""
         if self.completed:
             return False
 
-        prev_x = float(self.true_position[0])
         prev_pos = self.true_position.copy()
         alive = super().step()
 
-        # Обновление аккумулятора и пройденной дистанции
-        total_wind = self.wind_enu_m_s + self.gust_enu_m_s
-        temp_c = 15.0 + 4.0 * (1.0 - math.exp(-self.time_s / 300.0))
-        self.battery.update(self.true_ground_velocity, total_wind, self.dt, temp_c)
         self.actual_distance_m += float(np.linalg.norm(self.true_position - prev_pos))
+        self.max_ground_speed_m_s = max(
+            self.max_ground_speed_m_s,
+            float(np.linalg.norm(self.true_ground_velocity)),
+        )
+        for event in self.flight_events:
+            self.pending_events.append(event)
+            self.event_history.append(event)
+        self.flight_events.clear()
 
         # Проверка событий в реальном времени
-        cur_x = float(self.true_position[0])
-        if not self.bridge_crossed and prev_x < 4800.0 <= cur_x:
-            self.bridge_crossed = True
-            self.bridge_clearance_m = float(self.mission.bridge_deck_m - self.true_position[2])
-            lvl = "ok" if self.bridge_clearance_m > 0 else "err"
-            self._push_event(
-                lvl,
-                f"Проход под стальным мостом! Запас до пролёта: {self.bridge_clearance_m:.2f} м",
-            )
+        bridge = next((o for o in self.mission.obstacles if o.kind == "bridge"), None)
+        if bridge is not None and not self.bridge_crossed:
+            previous_distance = np.linalg.norm(prev_pos[:2] - np.array([bridge.x, bridge.y]))
+            current_distance = np.linalg.norm(self.true_position[:2] - np.array([bridge.x, bridge.y]))
+            if previous_distance >= bridge.radius_m > current_distance:
+                self.bridge_crossed = True
+                deck = self.mission.terrain.height(bridge.x, bridge.y) + bridge.deck_agl_m
+                self.bridge_clearance_m = float(deck - self.true_position[2])
+                lvl = "ok" if self.bridge_clearance_m > 0 else "err"
+                self._push_event(
+                    lvl,
+                    f"Проход под мостом. Запас до пролёта: {self.bridge_clearance_m:.2f} м",
+                )
 
         wp_idx = min(self.target_index, len(self.mission.waypoints) - 1)
         cur_label = self.mission.waypoints[wp_idx].label
@@ -260,11 +189,15 @@ class LiveTwinSimulation(FlightSimulation):
             self._push_event("warn", "Попытка привязки по ориентиру не прошла валидацию")
 
         if self.completed:
-            self._push_event("ok", f"Миссия успешно завершена за {self.time_s / 60.0:.2f} мин!")
+            if self.failed:
+                self._push_event("err", self.completion_reason)
+            else:
+                self._push_event("ok", f"Миссия успешно завершена за {self.time_s / 60.0:.2f} мин")
 
         return alive
 
     def update_live_stats(self) -> tuple[float, float]:
+        """Накапливает ошибки, нарушения и предельные значения для отображаемого кадра записи."""
         nav_err = float(np.linalg.norm(self.ins.solution.position - self.true_position))
         route_err = self._point_route_error(self.true_position)
         self._err_sq_sum += nav_err * nav_err
@@ -277,26 +210,12 @@ class LiveTwinSimulation(FlightSimulation):
         if self.mission.is_in_no_fly_zone(float(self.true_position[0]), float(self.true_position[1])):
             self.no_fly_violations += 1
         true_agl = float(self.true_position[2] - self.mission.terrain.height(self.true_position[0], self.true_position[1]))
-        if 100.0 <= self.true_position[0] <= 5350.0 and true_agl < self.min_en_route_agl:
+        if self.time_s > 2.0 and not self.failsafe_active and true_agl < self.min_en_route_agl:
             self.min_en_route_agl = true_agl
         return nav_err, route_err
 
-    def set_features_live(self, features: SimulationFeatures) -> None:
-        old = self.features
-        self.features = features
-        # Синхронизация таймеров при включении на лету
-        if features.vio and not old.vio:
-            self.next_vio_s = self.time_s
-        if features.radar_altimeter and not old.radar_altimeter:
-            self.next_radar_altimeter_s = self.time_s
-        self._push_event(
-            "info",
-            f"Каналы обновлены: VIO={'ВКЛ' if features.vio else 'ОТКЛ'}, "
-            f"РВ={'ВКЛ' if features.radar_altimeter else 'ОТКЛ'}, "
-            f"Ориентиры={'ВКЛ' if features.landmark_correction else 'ОТКЛ'}",
-        )
-
     def telemetry_packet(self) -> dict[str, Any]:
+        """Сериализует истину, оценку EKF, все датчики, АКБ, среду и статистику текущего состояния."""
         nav_err, route_err = self.update_live_stats()
         state = self.ins.solution
         R_true = rotation_matrix_from_quaternion(self.true_attitude)
@@ -307,7 +226,12 @@ class LiveTwinSimulation(FlightSimulation):
             self.true_position[2]
             - self.mission.terrain.height(self.true_position[0], self.true_position[1])
         )
-        over_water = bool(abs(self.true_position[0] - 4800.0) < 140.0)
+        over_water = any(
+            o.kind == "bridge"
+            and abs(self.true_position[0] - o.x) < 140.0
+            and abs(self.true_position[1] - o.y) < 180.0
+            for o in self.mission.obstacles
+        )
         wp_idx = min(self.target_index, len(self.mission.waypoints) - 1)
         wp = self.mission.waypoints[wp_idx]
 
@@ -353,7 +277,10 @@ class LiveTwinSimulation(FlightSimulation):
         return {
             "t": round(self.time_s, 3),
             "completed": self.completed,
-            "stage": wp.label,
+            "failed": self.failed,
+            "completion_reason": self.completion_reason,
+            "failsafe_active": self.failsafe_active,
+            "stage": "АВАРИЙНАЯ ПОСАДКА" if self.failsafe_active and not self.completed else wp.label,
             "wp_index": wp_idx,
             "wp_total": len(self.mission.waypoints),
             "features": self.features.as_dict(),
@@ -454,6 +381,7 @@ class LiveTwinSimulation(FlightSimulation):
             "battery": self.battery.as_dict(),
             "mission_stats": {
                 "distance_m": round(self.actual_distance_m, 1),
+                "max_speed_m_s": round(self.max_ground_speed_m_s, 2),
                 "no_fly_violations": self.no_fly_violations,
                 "min_agl": safe_float(self.min_en_route_agl) if math.isfinite(self.min_en_route_agl) else safe_float(true_agl),
                 "bridge_clearance_m": safe_float(self.bridge_clearance_m),
@@ -463,22 +391,41 @@ class LiveTwinSimulation(FlightSimulation):
 
 
 class SimulationManager:
+    """Сначала рассчитывает полный полёт, затем выдаёт записанные кадры для 3D.
+
+    Физика, датчики и фильтр выполняются только в ``_rebuild_recording``. Методы
+    ``step``, ``seek`` и ``jump_to_obstacle`` лишь выбирают готовые кадры и участки
+    журнала, поэтому перемотка не изменяет результаты и не запускает симуляцию заново.
+    """
+
     def __init__(self) -> None:
-        self.lock = threading.Lock()
+        """Создаёт пустую сессию; дорогой расчёт откладывается до первого `/api/init`."""
+        self.lock = threading.RLock()
         self.seed = 42
         self.features = SimulationFeatures()
-        self.sim = LiveTwinSimulation(seed=self.seed, features=self.features)
-        self._terrain_cache = self._build_scene_payload(self.sim.mission)
+        self.mission_config = default_mission_config()
+        self.missions_dir = BASE_DIR / "missions"
+        self.sim: LiveTwinSimulation | None = None
+        self.frames: list[dict[str, Any]] = []
+        self.frame_period_s = 0.05
+        self.playback_index = 0
+        self.calculation_time_s = 0.0
+        self._terrain_cache: dict[str, Any] = {}
+        self._statistics: dict[str, Any] = {}
 
     @staticmethod
     def _build_scene_payload(mission: Mission) -> dict[str, Any]:
-        nx, ny = 220, 44
-        x_vals = np.linspace(-150.0, 5600.0, nx)
-        y_vals = np.linspace(-420.0, 420.0, ny)
+        """Готовит рельеф, маршрут, КТ, препятствия и воду в компактном JSON для Three.js."""
+        bounds = mission.config["bounds"]
+        nx, ny = 180, 70
+        x_vals = np.linspace(bounds["x_min"], bounds["x_max"], nx)
+        y_vals = np.linspace(bounds["y_min"], bounds["y_max"], ny)
         xx, yy = np.meshgrid(x_vals, y_vals)
         zz = mission.terrain.height(xx, yy)
-
+        bridges = [o for o in mission.obstacles if o.kind == "bridge"]
         return {
+            "name": mission.config["name"],
+            "bounds": bounds,
             "terrain": {
                 "nx": nx,
                 "ny": ny,
@@ -491,11 +438,18 @@ class SimulationManager:
                     "x": round(p.x, 2),
                     "y": round(p.y, 2),
                     "z": round(p.z, 2),
-                    "speed": p.speed_m_s,
+                    "speed": round(p.speed_m_s, 2),
                     "label": p.label,
                     "obstacle": p.obstacle_number,
                 }
                 for p in mission.waypoints
+            ],
+            "control_points": [
+                {
+                    **point,
+                    "z": round(float(mission.terrain.height(point["x"], point["y"]) + point["agl"]), 2),
+                }
+                for point in mission.config["waypoints"]
             ],
             "obstacles": [
                 {
@@ -505,97 +459,260 @@ class SimulationManager:
                     "x": o.x,
                     "y": o.y,
                     "radius_m": o.radius_m,
+                    "height_m": o.height_m,
+                    "deck_agl_m": o.deck_agl_m,
                     "terrain_z": round(float(mission.terrain.height(o.x, o.y)), 2),
                     "extra_pct": round(o.extra_path_fraction * 100.0, 1),
                 }
                 for o in mission.obstacles
             ],
-            "bridge_deck_m": round(mission.bridge_deck_m, 2),
-            "bridge_terrain_z": round(float(mission.terrain.height(4800.0, 0.0)), 2),
+            "bridge_deck_m": safe_float(mission.bridge_deck_m),
+            "bridge_terrain_z": safe_float(mission.terrain.height(bridges[0].x, bridges[0].y)) if bridges else None,
+            "water": [
+                {"x": o.x, "y": o.y, "z": safe_float(mission.terrain.height(o.x, o.y) + 5.5)}
+                for o in bridges
+            ],
             "ideal_length_m": round(mission.ideal_length_m, 1),
+            "design_length_m": round(mission.design_ideal_length_m, 1),
+            "estimated_duration_min": round(mission.ideal_length_m / mission.settings["cruise_speed_m_s"] / 60.0 * 1.15, 1),
+            "events": [
+                {
+                    "number": event.obstacle.number,
+                    "name": event.obstacle.name,
+                    "required_pct": round(event.obstacle.extra_path_fraction * 100.0, 2),
+                    "actual_pct": round(event.actual_extra_fraction * 100.0, 2),
+                }
+                for event in mission.events
+            ],
+        }
+
+    def _rebuild_recording(self) -> None:
+        """Полностью рассчитывает миссию и сохраняет телеметрию с частотой 20 Гц.
+
+        Внутренний интегратор по-прежнему работает с шагом 0,005 с. Для просмотра
+        сохраняется каждое десятое состояние; итоговый кадр добавляется всегда, даже
+        если момент завершения не совпал с регулярной сеткой записи.
+        """
+        import time
+
+        started = time.perf_counter()
+        sim = LiveTwinSimulation(
+            seed=self.seed,
+            features=self.features,
+            mission=Mission(self.mission_config),
+        )
+        frames = [sim.telemetry_packet()]
+        next_frame_s = self.frame_period_s
+        while not sim.completed and sim.time_s < 1800.0:
+            sim.step()
+            if sim.time_s + 1e-9 >= next_frame_s or sim.completed:
+                frames.append(sim.telemetry_packet())
+                next_frame_s += self.frame_period_s
+        if not sim.completed:
+            raise RuntimeError("Маршрут не завершён за 1800 с; 3D-визуализация не запущена")
+        if frames[-1]["t"] < sim.time_s - 1e-9:
+            frames.append(sim.telemetry_packet())
+
+        self.sim = sim
+        self.frames = frames
+        self.playback_index = 0
+        self.calculation_time_s = time.perf_counter() - started
+        self._statistics = sim.statistics()
+        self._terrain_cache = self._build_scene_payload(sim.mission)
+        self._terrain_cache["estimated_duration_min"] = sim.time_s / 60.0
+        self._terrain_cache["duration_s"] = sim.time_s
+
+    def _require_recording(self) -> None:
+        """Выполняет единственный первичный расчёт, если запись ещё не готова."""
+        if not self.frames:
+            self._rebuild_recording()
+
+    def _session_payload(self) -> dict[str, Any]:
+        """Возвращает начальный кадр, итоговый отчёт и параметры готовой записи."""
+        return {
+            "scene": self._terrain_cache,
+            "seed": self.seed,
+            "telemetry": copy.deepcopy(self.frames[0]),
+            "statistics": copy.deepcopy(self._statistics),
+            "duration_s": self.frames[-1]["t"],
+            "frame_period_s": self.frame_period_s,
+            "frames_count": len(self.frames),
+            "calculation_time_s": round(self.calculation_time_s, 3),
         }
 
     def get_init(self) -> dict[str, Any]:
+        """Гарантирует готовность расчёта и отдаёт всё необходимое для первого экрана."""
         with self.lock:
+            self._require_recording()
             return {
                 "scene": self._terrain_cache,
                 "seed": self.seed,
-                "telemetry": self.sim.telemetry_packet(),
+                "mission": self.sim.mission.to_dict(),
+                "default_mission": default_mission_config(),
+                "saved_missions": self.list_missions(),
+                **self._session_payload(),
             }
 
+    def preview_mission(self, config: dict[str, Any]) -> dict[str, Any]:
+        """Проверяет геометрию редактора без запуска дорогой полётной симуляции."""
+        mission = Mission(config)
+        return {"scene": self._build_scene_payload(mission)}
+
+    def apply_mission(self, config: dict[str, Any]) -> dict[str, Any]:
+        """Сохраняет новую карту и полностью пересчитывает её перед визуализацией."""
+        mission = Mission(config)
+        with self.lock:
+            self.mission_config = mission.to_dict()
+            self._rebuild_recording()
+            return {"ok": True, "scene": self._terrain_cache, **self._session_payload()}
+
+    def list_missions(self) -> list[dict[str, str]]:
+        """Перечисляет корректные JSON-файлы пользовательских карт и миссий."""
+        if not self.missions_dir.exists():
+            return []
+        missions = []
+        for path in sorted(self.missions_dir.glob("*.json")):
+            try:
+                with path.open(encoding="utf-8") as file:
+                    data = json.load(file)
+                missions.append({"filename": path.name, "name": str(data.get("name", path.stem))})
+            except (OSError, ValueError, TypeError):
+                continue
+        return missions
+
+    def save_mission(self, config: dict[str, Any]) -> dict[str, Any]:
+        """Проверяет и сохраняет миссию под безопасным именем без запуска расчёта."""
+        mission = Mission(config)
+        safe_name = "".join(
+            char if char.isalnum() or char in {" ", "-", "_"} else "_"
+            for char in mission.config["name"]
+        ).strip().replace(" ", "_")[:70]
+        filename = f"{safe_name or 'mission'}.json"
+        self.missions_dir.mkdir(parents=True, exist_ok=True)
+        path = self.missions_dir / filename
+        with path.open("w", encoding="utf-8") as file:
+            json.dump(mission.to_dict(), file, ensure_ascii=False, indent=2)
+        return {"ok": True, "filename": filename, "name": mission.config["name"]}
+
+    def load_mission(self, filename: str) -> dict[str, Any]:
+        """Загружает сохранение из разрешённого каталога и готовит новую запись."""
+        if Path(filename).name != filename or not filename.endswith(".json"):
+            raise ValueError("Некорректное имя файла миссии")
+        path = self.missions_dir / filename
+        if not path.exists():
+            raise ValueError("Сохранённая миссия не найдена")
+        with path.open(encoding="utf-8") as file:
+            return self.apply_mission(json.load(file))
+
+    def _packet_at(self, index: int) -> dict[str, Any]:
+        """Возвращает независимую копию записанного кадра без изменения симуляции."""
+        self.playback_index = max(0, min(index, len(self.frames) - 1))
+        return copy.deepcopy(self.frames[self.playback_index])
+
     def step(self, steps: int) -> dict[str, Any]:
+        """Сдвигает позицию воспроизведения; физические шаги здесь не вычисляются.
+
+        Аргумент сохранён в прежних единицах 0,005 с для совместимости интерфейса.
+        В траекторию попадают все записанные точки между прежним и новым кадром.
+        """
         steps = max(1, min(int(steps), 600))
         with self.lock:
-            trail_true = []
-            trail_est = []
-            stride = max(1, steps // 6)
-            for i in range(steps):
-                if self.sim.completed:
-                    break
-                self.sim.step()
-                if (i + 1) % stride == 0 or i == steps - 1 or self.sim.completed:
-                    p = self.sim.true_position
-                    e = self.sim.ins.solution.position
-                    trail_true.append([round(float(p[0]), 2), round(float(p[1]), 2), round(float(p[2]), 2)])
-                    trail_est.append([round(float(e[0]), 2), round(float(e[1]), 2), round(float(e[2]), 2)])
-            pkt = self.sim.telemetry_packet()
-            pkt["trail_true"] = trail_true
-            pkt["trail_est"] = trail_est
+            self._require_recording()
+            old_time = self.frames[self.playback_index]["t"]
+            frame_step = max(1, round(steps * self.sim.dt / self.frame_period_s))
+            pkt = self._packet_at(self.playback_index + frame_step)
+            new_time = pkt["t"]
+            new_logs = [
+                row for row in self.sim.logs
+                if old_time + 1e-9 < row["time_s"] <= new_time + 1e-9
+            ]
+            pkt["trail_true"] = [
+                [round(r["true_x_m"], 2), round(r["true_y_m"], 2), round(r["true_z_m"], 2)]
+                for r in new_logs
+            ]
+            pkt["trail_est"] = [
+                [round(r["estimated_x_m"], 2), round(r["estimated_y_m"], 2), round(r["estimated_z_m"], 2)]
+                for r in new_logs
+            ]
             return pkt
 
     def reset(self, seed: int, features: SimulationFeatures) -> dict[str, Any]:
+        """Запускает новый полный расчёт с выбранными seed и каналами датчиков."""
         with self.lock:
             self.seed = int(seed)
             self.features = features
-            self.sim = LiveTwinSimulation(seed=self.seed, features=self.features)
-            return self.sim.telemetry_packet()
+            self._rebuild_recording()
+            return self._session_payload()
 
     def set_features(self, features: SimulationFeatures) -> dict[str, Any]:
+        """Пересчитывает всю запись, поскольку датчики влияют на прошлое и будущее."""
+        return self.reset(self.seed, features)
+
+    def _with_full_trail(self, pkt: dict[str, Any]) -> dict[str, Any]:
+        """Добавляет историю только до выбранного момента для мгновенной перемотки."""
+        end = 0
+        for index, row in enumerate(self.sim.logs):
+            if row["time_s"] > pkt["t"] + 1e-9:
+                break
+            end = index + 1
+        logs = self.sim.logs[:max(1, end)]
+        stride = max(1, len(logs) // 700)
+        selected = logs[::stride]
+        if selected[-1] is not logs[-1]:
+            selected.append(logs[-1])
+        pkt["all_events"] = [
+            event for event in self.sim.event_history if event["t"] <= pkt["t"] + 1e-9
+        ]
+        pkt["full_trail_true"] = [
+            [round(r["true_x_m"], 2), round(r["true_y_m"], 2), round(r["true_z_m"], 2)]
+            for r in selected
+        ]
+        pkt["full_trail_est"] = [
+            [round(r["estimated_x_m"], 2), round(r["estimated_y_m"], 2), round(r["estimated_z_m"], 2)]
+            for r in selected
+        ]
+        return pkt
+
+    def seek(self, target_time_s: float) -> dict[str, Any]:
+        """Мгновенно выбирает ближайший записанный кадр в пределах длительности."""
+        target_time_s = float(target_time_s)
+        if not math.isfinite(target_time_s) or target_time_s < 0:
+            raise ValueError("Время на таймлайне должно быть неотрицательным числом")
         with self.lock:
-            self.features = features
-            self.sim.set_features_live(features)
-            return self.sim.telemetry_packet()
+            self._require_recording()
+            index = round(target_time_s / self.frame_period_s)
+            return self._with_full_trail(self._packet_at(index))
 
     def jump_to_obstacle(self, obstacle_number: int) -> dict[str, Any]:
+        """Находит в журнале подход к препятствию и переводит туда воспроизведение."""
         with self.lock:
+            self._require_recording()
             obs = next((o for o in self.sim.mission.obstacles if o.number == obstacle_number), None)
             if obs is None:
-                return self.sim.telemetry_packet()
-            target_x = max(0.0, obs.x - 190.0)
-            if self.sim.true_position[0] > target_x + 30.0 or self.sim.completed:
-                self.sim = LiveTwinSimulation(seed=self.seed, features=self.features)
-
-            guard = 0
-            while not self.sim.completed and self.sim.true_position[0] < target_x and guard < 250000:
-                self.sim.step()
-                guard += 1
-
-            # Собираем прореженный след от старта до текущей точки для бесшовной 3D-трассы
-            logs = self.sim.logs
-            stride = max(1, len(logs) // 700)
-            full_true = [
-                [round(r["true_x_m"], 2), round(r["true_y_m"], 2), round(r["true_z_m"], 2)]
-                for r in logs[::stride]
+                return self._packet_at(self.playback_index)
+            threshold = max(190.0, obs.radius_m + 80.0)
+            candidates = [
+                row for row in self.sim.logs
+                if np.hypot(row["true_x_m"] - obs.x, row["true_y_m"] - obs.y) < threshold
             ]
-            full_est = [
-                [round(r["estimated_x_m"], 2), round(r["estimated_y_m"], 2), round(r["estimated_z_m"], 2)]
-                for r in logs[::stride]
-            ]
-            self.sim._push_event("info", f"Быстрый переход к препятствию #{obs.number}: {obs.name}")
-            pkt = self.sim.telemetry_packet()
-            pkt["full_trail_true"] = full_true
-            pkt["full_trail_est"] = full_est
-            return pkt
+            row = candidates[0] if candidates else min(
+                self.sim.logs,
+                key=lambda item: np.hypot(item["true_x_m"] - obs.x, item["true_y_m"] - obs.y),
+            )
+            return self.seek(row["time_s"])
 
 
 MANAGER = SimulationManager()
 
 
 class GCSHandler(BaseHTTPRequestHandler):
+    """HTTP-адаптер между браузером и менеджером записи; не содержит физических вычислений."""
     def log_message(self, format: str, *args: Any) -> None:
+        """Отключает частые служебные сообщения HTTP, чтобы консоль оставалась читаемой."""
         return  # Не засоряем консоль частыми тиками телеметрии
 
     def _send_json(self, data: dict[str, Any], status: int = HTTPStatus.OK) -> None:
+        """Сериализует ответ в UTF-8, запрещает NaN и кэширование телеметрии."""
         raw = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -605,6 +722,7 @@ class GCSHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _send_file(self, path: Path, content_type: str) -> None:
+        """Отдаёт статический HTML или JavaScript с явным MIME-типом и проверкой существования."""
         if not path.exists():
             self.send_error(HTTPStatus.NOT_FOUND, f"File not found: {path.name}")
             return
@@ -616,49 +734,61 @@ class GCSHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _read_body(self) -> dict[str, Any]:
+        """Читает ограниченный по размеру JSON-запрос и отсекает слишком большие файлы миссии."""
         length = int(self.headers.get("Content-Length", "0"))
         if length <= 0:
             return {}
+        if length > 2_000_000:
+            raise ValueError("Слишком большой файл миссии")
         return json.loads(self.rfile.read(length).decode("utf-8"))
 
     def do_GET(self) -> None:
+        """Обслуживает страницу, скрипты, инициализацию предрасчёта и список сохранённых миссий."""
         if self.path in ("/", "/index.html"):
             self._send_file(BASE_DIR / "gcs_ui.html", "text/html; charset=utf-8")
         elif self.path == "/three.min.js":
             self._send_file(BASE_DIR / "three.min.js", "application/javascript; charset=utf-8")
+        elif self.path == "/mission_editor.js":
+            self._send_file(BASE_DIR / "mission_editor.js", "application/javascript; charset=utf-8")
         elif self.path == "/api/init":
             self._send_json(MANAGER.get_init())
+        elif self.path == "/api/missions":
+            self._send_json({"missions": MANAGER.list_missions()})
         else:
             self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
+        """Маршрутизирует пересчёт, воспроизведение, перемотку, редактор и сохранения с понятными ошибками."""
         try:
             body = self._read_body()
             if self.path == "/api/step":
                 self._send_json(MANAGER.step(body.get("steps", 10)))
             elif self.path == "/api/reset":
-                feats = SimulationFeatures(
-                    vio=bool(body.get("vio", False)),
-                    radar_altimeter=bool(body.get("radar_altimeter", False)),
-                    landmark_correction=bool(body.get("landmark_correction", False)),
-                )
-                self._send_json(MANAGER.reset(body.get("seed", 42), feats))
+                self._send_json(MANAGER.reset(body.get("seed", 42), SimulationFeatures.from_dict(body)))
             elif self.path == "/api/features":
-                feats = SimulationFeatures(
-                    vio=bool(body.get("vio", False)),
-                    radar_altimeter=bool(body.get("radar_altimeter", False)),
-                    landmark_correction=bool(body.get("landmark_correction", False)),
-                )
-                self._send_json(MANAGER.set_features(feats))
+                self._send_json(MANAGER.set_features(SimulationFeatures.from_dict(body)))
             elif self.path == "/api/jump":
                 self._send_json(MANAGER.jump_to_obstacle(int(body.get("obstacle_number", 1))))
+            elif self.path == "/api/seek":
+                self._send_json(MANAGER.seek(body.get("time_s", 0)))
+            elif self.path == "/api/mission":
+                self._send_json(MANAGER.apply_mission(body.get("mission", body)))
+            elif self.path == "/api/preview":
+                self._send_json(MANAGER.preview_mission(body.get("mission", body)))
+            elif self.path == "/api/missions/save":
+                self._send_json(MANAGER.save_mission(body.get("mission", body)))
+            elif self.path == "/api/missions/load":
+                self._send_json(MANAGER.load_mission(str(body.get("filename", ""))))
             else:
                 self.send_error(HTTPStatus.NOT_FOUND)
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
         except Exception as exc:
             self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
 
 def main() -> None:
+    """Запускает локальный HTTP-сервер и открывает браузер; расчёт начинается при первом API-запросе."""
     host = "127.0.0.1"
     port = 8080
     server = ThreadingHTTPServer((host, port), GCSHandler)

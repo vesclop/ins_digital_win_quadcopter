@@ -1,4 +1,10 @@
-"""Модели барометра BMP390 и магнитометра IST8310."""
+"""Модели авионики: IMU, барометр, магнитометр, радар, VIO и высотомер.
+
+Каждый класс получает истинное состояние только на этапе физического расчёта и
+возвращает измерение с характерными для прибора шумами и искажениями. Навигационный
+фильтр видит уже эти измерения, а не истинное состояние. Общий генератор NumPy
+обеспечивает воспроизводимость полного прогона по одному seed.
+"""
 
 from dataclasses import dataclass
 from math import atan2, cos, degrees, hypot, sin
@@ -12,12 +18,14 @@ BAROMETRIC_EXPONENT = 5.25588
 
 
 def pressure_from_altitude(altitude_m: float) -> float:
+    """Переводит высоту в давление по стандартной барометрической формуле."""
     return SEA_LEVEL_PRESSURE_PA * (
         1.0 - TEMPERATURE_LAPSE_K_M * altitude_m / SEA_LEVEL_TEMPERATURE_K
     ) ** BAROMETRIC_EXPONENT
 
 
 def altitude_from_pressure(pressure_pa: float) -> float:
+    """Обращает барометрическую формулу и возвращает высоту в метрах."""
     return SEA_LEVEL_TEMPERATURE_K / TEMPERATURE_LAPSE_K_M * (
         1.0 - (pressure_pa / SEA_LEVEL_PRESSURE_PA) ** (1.0 / BAROMETRIC_EXPONENT)
     )
@@ -25,17 +33,20 @@ def altitude_from_pressure(pressure_pa: float) -> float:
 
 @dataclass(frozen=True)
 class BarometerReading:
+    """Одно измерение BMP390: давление, вычисленная высота и температура."""
+
     pressure_pa: float
     altitude_m: float
     temperature_c: float
 
 
 class BMP390Barometer:
-    """Относительная барометрическая высота с шумом и температурным дрейфом."""
+    """Моделирует относительную высоту с шумом, ветром винтов и погодным дрейфом."""
 
     sample_rate_hz = 25.0
 
     def __init__(self, reference_altitude_m: float, rng: np.random.Generator):
+        """Запоминает опорную высоту, давление и параметры погрешностей."""
         self.reference_altitude_m = reference_altitude_m
         self.reference_pressure_pa = pressure_from_altitude(reference_altitude_m)
         self.rng = rng
@@ -47,9 +58,11 @@ class BMP390Barometer:
 
     @property
     def period_s(self) -> float:
+        """Возвращает период измерений 25 Гц для планировщика симуляции."""
         return 1.0 / self.sample_rate_hz
 
     def read(self, true_altitude_m: float, temperature_c: float, time_s: float) -> BarometerReading:
+        """Формирует давление и высоту с шумом, дрейфом и температурной поправкой."""
         true_pressure = pressure_from_altitude(true_altitude_m)
         measured_pressure = (
             true_pressure
@@ -65,6 +78,8 @@ class BMP390Barometer:
 
 @dataclass(frozen=True)
 class MagnetometerReading:
+    """Вектор поля в осях корпуса, курс, признак валидности и модуль поля."""
+
     field_body_ut: np.ndarray
     heading_deg: float
     valid: bool
@@ -77,6 +92,7 @@ class IST8310Magnetometer:
     sample_rate_hz = 50.0
 
     def __init__(self, rng: np.random.Generator):
+        """Задаёт шум, квантование, жёсткое железо и модель магнитного поля Земли."""
         self.rng = rng
         self.noise_ut = 0.12
         self.quantization_ut = 100.0 / 1320.0
@@ -88,6 +104,7 @@ class IST8310Magnetometer:
 
     @property
     def period_s(self) -> float:
+        """Возвращает период измерений 50 Гц."""
         return 1.0 / self.sample_rate_hz
 
     def read(
@@ -96,6 +113,11 @@ class IST8310Magnetometer:
         disturbance_enu_ut: np.ndarray,
         temperature_c: float,
     ) -> MagnetometerReading:
+        """Измеряет поле с учётом курса, помех моста, температуры и квантования.
+
+        Признак ``valid`` сравнивает модуль измеренного поля с ожидаемым земным.
+        Он позволяет не передавать EKF курс в зоне сильной магнитной аномалии.
+        """
         heading = np.deg2rad(true_heading_deg)
         field_enu = self.earth_field_enu_ut + disturbance_enu_ut
         east, north, up = field_enu
@@ -122,25 +144,30 @@ class IST8310Magnetometer:
 
 
 def angle_error_deg(estimated_deg: float, true_deg: float) -> float:
+    """Возвращает кратчайшую знаковую ошибку угла строго в интервале [-180; 180)."""
     return (estimated_deg - true_deg + 180.0) % 360.0 - 180.0
 
 
 def distance_2d(x: float, y: float, center_x: float, center_y: float) -> float:
+    """Вычисляет горизонтальное расстояние между точкой и центром препятствия."""
     return hypot(x - center_x, y - center_y)
 
 
 @dataclass(frozen=True)
 class IMUReading:
+    """Угловая скорость и удельная сила IMU в связанных осях корпуса."""
+
     gyro_rad_s: np.ndarray
     specific_force_m_s2: np.ndarray
 
 
 class ICM42688P:
-    """ICM-42688-P: калиброванные остаточные смещения, шум, дрейф и насыщение."""
+    """ICM-42688-P: остаточные смещения, шум, дрейф, перекрёстные оси и насыщение."""
 
     sample_rate_hz = 200.0
 
     def __init__(self, rng: np.random.Generator):
+        """Случайно выставляет остаточные погрешности после начальной калибровки."""
         self.rng = rng
         self.gyro_bias_rad_s = rng.normal(0.0, np.deg2rad(0.03), 3)
         self.accel_bias_m_s2 = rng.normal(0.0, 0.04, 3)
@@ -154,6 +181,7 @@ class ICM42688P:
 
     @staticmethod
     def _cross_axis_matrix(rng: np.random.Generator, sigma: float) -> np.ndarray:
+        """Создаёт матрицу перекрёстной чувствительности с нулевой диагональю."""
         matrix = rng.normal(0.0, sigma, (3, 3))
         np.fill_diagonal(matrix, 0.0)
         return matrix
@@ -164,6 +192,11 @@ class ICM42688P:
         true_specific_force_m_s2: np.ndarray,
         temperature_c: float,
     ) -> IMUReading:
+        """Возвращает измерения 200 Гц со случайным блужданием и температурным дрейфом.
+
+        После масштабных и перекрёстных искажений добавляются смещения и белый шум,
+        а выход ограничивается паспортными диапазонами гироскопа и акселерометра.
+        """
         dt = 1.0 / self.sample_rate_hz
         self.gyro_bias_rad_s += self.rng.normal(0.0, np.deg2rad(0.00005) * np.sqrt(dt), 3)
         self.accel_bias_m_s2 += self.rng.normal(0.0, 0.00008 * np.sqrt(dt), 3)
@@ -196,6 +229,8 @@ class ICM42688P:
 
 @dataclass(frozen=True)
 class VelocityReading:
+    """Скорость ENU, её СКО и необязательные исходные проекции радарных лучей."""
+
     velocity_enu_m_s: np.ndarray
     sigma_m_s: np.ndarray
     radial_speeds_m_s: np.ndarray | None = None
@@ -203,14 +238,18 @@ class VelocityReading:
 
 
 class VisualOdometry:
+    """Упрощённая VIO с ошибкой масштаба, дрейфом смещения и потерей текстуры."""
+
     sample_rate_hz = 20.0
 
     def __init__(self, rng: np.random.Generator):
+        """Выбирает постоянную ошибку масштаба и начальное смещение скорости."""
         self.rng = rng
         self.scale_error = rng.normal(0.0, 0.008)
         self.bias_enu_m_s = rng.normal(0.0, 0.025, 3)
 
     def read(self, ground_velocity_enu: np.ndarray, available: bool) -> VelocityReading | None:
+        """Возвращает зашумлённую скорость либо ``None`` при потере визуального слежения."""
         if not available:
             return None
         self.bias_enu_m_s += self.rng.normal(0.0, 0.00035, 3)
@@ -231,6 +270,7 @@ class IWR6843AOPDopplerRadar:
     delay_s = 0.06
 
     def __init__(self, rng: np.random.Generator):
+        """Строит геометрию трёх лучей и выбирает ошибку масштаба радара."""
         self.rng = rng
         self.scale_error = rng.normal(0.0, 0.003)
         self.maximum_radial_speed_m_s = 30.0
@@ -253,6 +293,12 @@ class IWR6843AOPDopplerRadar:
         rotation_body_to_enu: np.ndarray,
         over_water: bool,
     ) -> VelocityReading:
+        """Измеряет три радиальные скорости и восстанавливает вектор скорости ENU.
+
+        Над водой увеличивается шум отражения. Измерения ограничиваются, квантуются
+        по 256 доплеровским ячейкам, затем методом наименьших квадратов превращаются
+        в вектор; также возвращаются частоты Доплера и СКО для EKF.
+        """
         velocity_body = rotation_body_to_enu.T @ ground_velocity_enu
         radial_true = self.beams_body @ velocity_body
         surface_noise = 0.25 if over_water else 0.08
@@ -284,11 +330,15 @@ class IWR6843AOPDopplerRadar:
 
 
 class RadarAltimeter:
+    """Радиовысотомер 50 Гц с повышенным шумом отражения над водной поверхностью."""
+
     sample_rate_hz = 50.0
 
     def __init__(self, rng: np.random.Generator):
+        """Сохраняет общий генератор случайных чисел для воспроизводимых измерений."""
         self.rng = rng
 
     def read(self, true_agl_m: float, over_water: bool) -> float:
+        """Возвращает истинную высоту AGL с нормальным шумом выбранной поверхности."""
         sigma = 0.3 if over_water else 0.16
         return true_agl_m + self.rng.normal(0.0, sigma)
