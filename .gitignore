@@ -43,5 +43,8 @@ out/
 *.bak
 *~
 
+# Generated flight recordings
+digital_twin/results/
+
 # Office lock files (docs/)
 ~$*

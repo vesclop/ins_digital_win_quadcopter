@@ -110,7 +110,8 @@ class FlightSimulation:
             settings["critical_soc_pct"],
         )
         self.dt = dt
-        self.rng = np.random.default_rng(seed)
+        self.seed = int(seed)
+        self.rng = np.random.default_rng(self.seed)
         self.drone = UAV()
         self.true_position = self.mission.route_array[0].copy()
         first_leg = self.mission.route_array[1] - self.mission.route_array[0]
@@ -149,7 +150,7 @@ class FlightSimulation:
         self.pending_velocity_updates: list[tuple[float, object]] = []
         self.last_barometer = self.barometer.read(self.true_position[2], 15.0, 0.0)
         self.last_magnetometer = self.magnetometer.read(self.true_heading_deg, np.zeros(3), 15.0)
-        self.magnetic_accepted = False
+        self.magnetic_accepted = bool(self.last_magnetometer.valid)
         self.last_radar_agl_m = 2.0 if self.features.radar_altimeter else float("nan")
         self.last_doppler_reading = None
         self.vio_available = False
@@ -198,12 +199,7 @@ class FlightSimulation:
             self.dt,
         )
 
-        over_water = any(
-            o.kind == "bridge"
-            and abs(self.true_position[0] - o.x) < 140.0
-            and abs(self.true_position[1] - o.y) < 180.0
-            for o in self.mission.obstacles
-        )
+        over_water = self.mission.is_over_water(float(self.true_position[0]), float(self.true_position[1]))
         if self.features.vio:
             self.vio_available = self.mission.terrain.vio_available(
                 self.true_position[0], self.true_position[1]
@@ -514,27 +510,33 @@ class FlightSimulation:
             for row in self.logs
         ])
         agl = np.array([row["true_agl_m"] for row in self.logs])
+        final_label = self.mission.waypoints[-1].label
         cruise_agl = np.array([
             row["true_agl_m"] for row in self.logs
-            if row["true_agl_m"] > 5.0
+            if row["time_s"] > 2.0 and not row["failsafe_active"] and row["target_label"] != final_label
         ])
         if cruise_agl.size == 0:
             cruise_agl = agl
-        no_fly_violations = sum(
-            self.mission.is_in_no_fly_zone(row["true_x_m"], row["true_y_m"])
-            for row in self.logs
-        )
+        no_fly_violations = 0
+        for obstacle in self.mission.obstacles:
+            if obstacle.kind != "no_fly":
+                continue
+            was_inside = False
+            for row in self.logs:
+                inside = bool(np.hypot(row["true_x_m"] - obstacle.x, row["true_y_m"] - obstacle.y) < obstacle.radius_m)
+                if inside and not was_inside:
+                    no_fly_violations += 1
+                was_inside = inside
         bridge = next((o for o in self.mission.obstacles if o.kind == "bridge"), None)
         bridge_clearance = None
         if bridge is not None:
-            bridge_index = min(
-                range(len(self.logs)),
-                key=lambda i: np.hypot(
-                    self.logs[i]["true_x_m"] - bridge.x,
-                    self.logs[i]["true_y_m"] - bridge.y,
-                ),
-            )
-            bridge_clearance = self.mission.bridge_deck_m - self.logs[bridge_index]["true_z_m"]
+            clearances = [
+                self.mission.bridge_deck_m - row["true_z_m"]
+                for row in self.logs
+                if self.mission.is_under_bridge_footprint(bridge, row["true_x_m"], row["true_y_m"])
+            ]
+            if clearances:
+                bridge_clearance = float(min(clearances))
         event_statistics = [
             {
                 "number": event.obstacle.number,
@@ -563,7 +565,7 @@ class FlightSimulation:
             "navigation_error_rms_m": float(np.sqrt(np.mean(navigation_error**2))),
             "navigation_error_max_m": float(np.max(navigation_error)),
             "final_navigation_error_m": float(navigation_error[-1]),
-            "barometer_error_rms_m": float(np.sqrt(np.mean(barometer_error**2))),
+            "barometer_error_rms_m": float(np.sqrt(np.mean(barometer_error**2))) if self.features.barometer else None,
             "heading_error_rms_deg": float(np.sqrt(np.mean(heading_error**2))),
             "heading_error_max_abs_deg": float(np.max(np.abs(heading_error))),
             "minimum_agl_m": float(np.min(agl)),

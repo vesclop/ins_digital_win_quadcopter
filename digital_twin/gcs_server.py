@@ -1,10 +1,8 @@
-"""Локальный сервер предрасчёта, подробной статистики и 3D-воспроизведения БПЛА.
+"""Локальный сервер миссий, фонового расчёта, архива и 3D-воспроизведения БПЛА.
 
-Порядок работы принципиален: при инициализации или смене настроек полностью
-выполняются физика, БИНС/EKF15, модели датчиков и батарея. Затем формируется итоговый
-отчёт, аналогичный ``res/summary.json``. Браузер получает готовую запись с частотой
-20 Гц; play, пауза, таймлайн и прыжки к препятствиям лишь выбирают сохранённые кадры.
-Сервер также предоставляет редактору CRUD-подобные операции для JSON-миссий.
+Запуск сервера и выбор миссии не выполняют физику. Полный расчёт стартует явно и
+сохраняется вместе с кадрами, журналом и статистикой. Повторное открытие записи,
+воспроизведение и перемотка используют только сохранённые данные.
 """
 
 from __future__ import annotations
@@ -14,11 +12,13 @@ import json
 import math
 import sys
 import threading
+import time
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import numpy as np
 
@@ -29,6 +29,7 @@ if str(BASE_DIR) not in sys.path:
 from configuration import SimulationFeatures
 from mission import Mission, default_mission_config
 from navigation import rotation_matrix_from_quaternion
+from recording import Recording, RecordingStore, recording_key
 from sensors import angle_error_deg
 from uav import FlightSimulation
 
@@ -80,10 +81,12 @@ class LiveTwinSimulation(FlightSimulation):
         self.route_err_max_m = 0.0
         self.actual_distance_m = 0.0
         self.no_fly_violations = 0
+        self._no_fly_inside: set[int] = set()
         self.max_ground_speed_m_s = 0.0
         self.min_en_route_agl = float("inf")
         self.bridge_crossed = False
         self.bridge_clearance_m: float | None = None
+        self._bridge_was_inside = False
 
         self._prev_label = ""
         self._prev_mag_valid = True
@@ -144,18 +147,20 @@ class LiveTwinSimulation(FlightSimulation):
 
         # Проверка событий в реальном времени
         bridge = next((o for o in self.mission.obstacles if o.kind == "bridge"), None)
-        if bridge is not None and not self.bridge_crossed:
-            previous_distance = np.linalg.norm(prev_pos[:2] - np.array([bridge.x, bridge.y]))
-            current_distance = np.linalg.norm(self.true_position[:2] - np.array([bridge.x, bridge.y]))
-            if previous_distance >= bridge.radius_m > current_distance:
+        if bridge is not None:
+            inside = self.mission.is_under_bridge_footprint(
+                bridge, float(self.true_position[0]), float(self.true_position[1])
+            )
+            if inside and not self._bridge_was_inside and not self.bridge_crossed:
                 self.bridge_crossed = True
                 deck = self.mission.terrain.height(bridge.x, bridge.y) + bridge.deck_agl_m
                 self.bridge_clearance_m = float(deck - self.true_position[2])
                 lvl = "ok" if self.bridge_clearance_m > 0 else "err"
                 self._push_event(
                     lvl,
-                    f"Проход под мостом. Запас до пролёта: {self.bridge_clearance_m:.2f} м",
+                    f"Вход под пролёт моста. Запас до деки: {self.bridge_clearance_m:.2f} м",
                 )
+            self._bridge_was_inside = inside
 
         wp_idx = min(self.target_index, len(self.mission.waypoints) - 1)
         cur_label = self.mission.waypoints[wp_idx].label
@@ -207,10 +212,17 @@ class LiveTwinSimulation(FlightSimulation):
             self.nav_err_max_m = nav_err
         if route_err > self.route_err_max_m:
             self.route_err_max_m = route_err
-        if self.mission.is_in_no_fly_zone(float(self.true_position[0]), float(self.true_position[1])):
-            self.no_fly_violations += 1
+        x, y = float(self.true_position[0]), float(self.true_position[1])
+        inside_now = {
+            obstacle.number
+            for obstacle in self.mission.obstacles
+            if obstacle.kind == "no_fly" and np.hypot(x - obstacle.x, y - obstacle.y) < obstacle.radius_m
+        }
+        self.no_fly_violations += len(inside_now - self._no_fly_inside)
+        self._no_fly_inside = inside_now
         true_agl = float(self.true_position[2] - self.mission.terrain.height(self.true_position[0], self.true_position[1]))
-        if self.time_s > 2.0 and not self.failsafe_active and true_agl < self.min_en_route_agl:
+        en_route = self.target_index < len(self.mission.waypoints) - 1
+        if self.time_s > 2.0 and not self.failsafe_active and en_route and true_agl < self.min_en_route_agl:
             self.min_en_route_agl = true_agl
         return nav_err, route_err
 
@@ -226,12 +238,7 @@ class LiveTwinSimulation(FlightSimulation):
             self.true_position[2]
             - self.mission.terrain.height(self.true_position[0], self.true_position[1])
         )
-        over_water = any(
-            o.kind == "bridge"
-            and abs(self.true_position[0] - o.x) < 140.0
-            and abs(self.true_position[1] - o.y) < 180.0
-            for o in self.mission.obstacles
-        )
+        over_water = self.mission.is_over_water(float(self.true_position[0]), float(self.true_position[1]))
         wp_idx = min(self.target_index, len(self.mission.waypoints) - 1)
         wp = self.mission.waypoints[wp_idx]
 
@@ -393,25 +400,30 @@ class LiveTwinSimulation(FlightSimulation):
 class SimulationManager:
     """Сначала рассчитывает полный полёт, затем выдаёт записанные кадры для 3D.
 
-    Физика, датчики и фильтр выполняются только в ``_rebuild_recording``. Методы
+    Физика, датчики и фильтр выполняются только в ``_calculate_recording``. Методы
     ``step``, ``seek`` и ``jump_to_obstacle`` лишь выбирают готовые кадры и участки
     журнала, поэтому перемотка не изменяет результаты и не запускает симуляцию заново.
     """
 
     def __init__(self) -> None:
-        """Создаёт пустую сессию; дорогой расчёт откладывается до первого `/api/init`."""
+        """Создаёт пустую станцию: выбор миссии и чтение архива не запускают физику."""
         self.lock = threading.RLock()
+        self.calculation_lock = threading.Lock()
         self.seed = 42
         self.features = SimulationFeatures()
         self.mission_config = default_mission_config()
         self.missions_dir = BASE_DIR / "missions"
-        self.sim: LiveTwinSimulation | None = None
-        self.frames: list[dict[str, Any]] = []
-        self.frame_period_s = 0.05
+        self.store = RecordingStore(BASE_DIR / "results")
+        self.recording: Recording | None = None
         self.playback_index = 0
-        self.calculation_time_s = 0.0
-        self._terrain_cache: dict[str, Any] = {}
-        self._statistics: dict[str, Any] = {}
+        self._calculation: dict[str, Any] = {
+            "status": "idle",
+            "progress": 0.0,
+            "stage": "Расчёт не запущен",
+            "elapsed_s": 0.0,
+            "run_id": None,
+            "error": None,
+        }
 
     @staticmethod
     def _build_scene_payload(mission: Mission) -> dict[str, Any]:
@@ -461,6 +473,9 @@ class SimulationManager:
                     "radius_m": o.radius_m,
                     "height_m": o.height_m,
                     "deck_agl_m": o.deck_agl_m,
+                    "length_m": o.length_m,
+                    "width_m": o.width_m,
+                    "angle_deg": o.angle_deg,
                     "terrain_z": round(float(mission.terrain.height(o.x, o.y)), 2),
                     "extra_pct": round(o.extra_path_fraction * 100.0, 1),
                 }
@@ -469,7 +484,14 @@ class SimulationManager:
             "bridge_deck_m": safe_float(mission.bridge_deck_m),
             "bridge_terrain_z": safe_float(mission.terrain.height(bridges[0].x, bridges[0].y)) if bridges else None,
             "water": [
-                {"x": o.x, "y": o.y, "z": safe_float(mission.terrain.height(o.x, o.y) + 5.5)}
+                {
+                    "x": o.x,
+                    "y": o.y,
+                    "z": safe_float(mission.terrain.height(o.x, o.y) + 5.5),
+                    "width_m": 280.0,
+                    "length_m": 840.0,
+                    "angle_deg": o.angle_deg,
+                }
                 for o in bridges
             ],
             "ideal_length_m": round(mission.ideal_length_m, 1),
@@ -486,72 +508,160 @@ class SimulationManager:
             ],
         }
 
-    def _rebuild_recording(self) -> None:
-        """Полностью рассчитывает миссию и сохраняет телеметрию с частотой 20 Гц.
-
-        Внутренний интегратор по-прежнему работает с шагом 0,005 с. Для просмотра
-        сохраняется каждое десятое состояние; итоговый кадр добавляется всегда, даже
-        если момент завершения не совпал с регулярной сеткой записи.
-        """
-        import time
-
+    def _calculate_recording(self, config: dict[str, Any], seed: int, features: SimulationFeatures) -> Recording:
+        """Выполняет физику в рабочем потоке и сообщает пройденную долю маршрута."""
         started = time.perf_counter()
-        sim = LiveTwinSimulation(
-            seed=self.seed,
-            features=self.features,
-            mission=Mission(self.mission_config),
-        )
+        frame_period_s = 0.05
+        sim = LiveTwinSimulation(seed=seed, features=features, mission=Mission(config))
         frames = [sim.telemetry_packet()]
-        next_frame_s = self.frame_period_s
+        next_frame_s = frame_period_s
+        route = sim.mission.route_array
+        cumulative = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(route, axis=0), axis=1))))
+        total = max(float(cumulative[-1]), 1.0)
+        last_index = len(route) - 1
         while not sim.completed and sim.time_s < 1800.0:
             sim.step()
             if sim.time_s + 1e-9 >= next_frame_s or sim.completed:
                 frames.append(sim.telemetry_packet())
-                next_frame_s += self.frame_period_s
+                next_frame_s += frame_period_s
+                target_index = min(sim.target_index, last_index)
+                previous_index = max(0, target_index - 1)
+                start = route[previous_index]
+                segment = route[target_index] - start
+                denominator = float(segment @ segment)
+                fraction = 0.0 if denominator < 1e-9 else float(np.clip(
+                    (sim.true_position - start) @ segment / denominator, 0.0, 1.0
+                ))
+                distance = cumulative[previous_index] + fraction * math.sqrt(denominator)
+                with self.lock:
+                    if self._calculation["status"] == "running":
+                        self._calculation.update(
+                            progress=max(self._calculation["progress"], min(0.99, distance / total)),
+                            elapsed_s=time.perf_counter() - started,
+                        )
         if not sim.completed:
-            raise RuntimeError("Маршрут не завершён за 1800 с; 3D-визуализация не запущена")
+            raise RuntimeError("Маршрут не завершён за 1800 с")
         if frames[-1]["t"] < sim.time_s - 1e-9:
             frames.append(sim.telemetry_packet())
+        scene = self._build_scene_payload(sim.mission)
+        scene["estimated_duration_min"] = sim.time_s / 60.0
+        scene["duration_s"] = sim.time_s
+        return Recording.from_simulation(
+            sim,
+            scene,
+            sim.statistics(),
+            time.perf_counter() - started,
+            frame_period_s,
+            frames,
+        )
 
-        self.sim = sim
-        self.frames = frames
-        self.playback_index = 0
-        self.calculation_time_s = time.perf_counter() - started
-        self._statistics = sim.statistics()
-        self._terrain_cache = self._build_scene_payload(sim.mission)
-        self._terrain_cache["estimated_duration_min"] = sim.time_s / 60.0
-        self._terrain_cache["duration_s"] = sim.time_s
-
-    def _require_recording(self) -> None:
-        """Выполняет единственный первичный расчёт, если запись ещё не готова."""
-        if not self.frames:
-            self._rebuild_recording()
+    def _require_recording(self) -> Recording:
+        """Возвращает открытую запись либо сообщает, что сначала нужно выбрать результат."""
+        if self.recording is None:
+            raise ValueError("Сначала рассчитайте миссию или откройте сохранённый результат")
+        return self.recording
 
     def _session_payload(self) -> dict[str, Any]:
         """Возвращает начальный кадр, итоговый отчёт и параметры готовой записи."""
+        recording = self._require_recording()
         return {
-            "scene": self._terrain_cache,
-            "seed": self.seed,
-            "telemetry": copy.deepcopy(self.frames[0]),
-            "statistics": copy.deepcopy(self._statistics),
-            "duration_s": self.frames[-1]["t"],
-            "frame_period_s": self.frame_period_s,
-            "frames_count": len(self.frames),
-            "calculation_time_s": round(self.calculation_time_s, 3),
+            "run_id": recording.run_id,
+            "created_at": recording.created_at,
+            "scene": copy.deepcopy(recording.scene),
+            "seed": recording.seed,
+            "mission": recording.mission.to_dict(),
+            "telemetry": copy.deepcopy(recording.frames[0]),
+            "statistics": copy.deepcopy(recording.statistics),
+            "duration_s": recording.frames[-1]["t"],
+            "frame_period_s": recording.frame_period_s,
+            "frames_count": len(recording.frames),
+            "calculation_time_s": round(recording.calculation_time_s, 3),
         }
 
-    def get_init(self) -> dict[str, Any]:
-        """Гарантирует готовность расчёта и отдаёт всё необходимое для первого экрана."""
+    def get_bootstrap(self) -> dict[str, Any]:
+        """Отдаёт только лёгкие карточки и настройки, без чтения всех архивов и расчёта."""
         with self.lock:
-            self._require_recording()
             return {
-                "scene": self._terrain_cache,
-                "seed": self.seed,
-                "mission": self.sim.mission.to_dict(),
+                "mission": copy.deepcopy(self.mission_config),
                 "default_mission": default_mission_config(),
                 "saved_missions": self.list_missions(),
-                **self._session_payload(),
+                "results": self.store.list(),
+                "calculation": copy.deepcopy(self._calculation),
+                "current_run_id": self.recording.run_id if self.recording else None,
             }
+
+    def load_result(self, run_id: str) -> dict[str, Any]:
+        """Открывает ранее сохранённые кадры без создания FlightSimulation."""
+        recording = self.store.load(run_id)
+        with self.lock:
+            self.recording = recording
+            self.mission_config = recording.mission.to_dict()
+            self.seed = recording.seed
+            self.features = recording.features
+            self.playback_index = 0
+            return self._session_payload()
+
+    def start_calculation(self, config: dict[str, Any], seed: int, features: SimulationFeatures) -> dict[str, Any]:
+        """Проверяет параметры и запускает единственный фоновый расчёт."""
+        mission = Mission(config)
+        seed = int(seed)
+        if not 0 <= seed <= 99999:
+            raise ValueError("Seed должен быть в диапазоне 0…99999")
+        key = recording_key(mission.to_dict(), seed, features)
+        if not self.calculation_lock.acquire(blocking=False):
+            raise ValueError("Другой расчёт уже выполняется")
+        with self.lock:
+            self.mission_config = mission.to_dict()
+            self.seed = seed
+            self.features = features
+            self._calculation = {
+                "status": "running",
+                "progress": 0.0,
+                "stage": "Динамика, датчики и БИНС/EKF15",
+                "elapsed_s": 0.0,
+                "run_id": None,
+                "error": None,
+                "key": key,
+            }
+
+        def worker() -> None:
+            try:
+                recording = self._calculate_recording(mission.to_dict(), seed, features)
+                with self.lock:
+                    self._calculation.update(stage="Сохранение записи", progress=0.995)
+                metadata = self.store.save(recording)
+                with self.lock:
+                    self.recording = recording
+                    self.playback_index = 0
+                    self._calculation.update(
+                        status="ready",
+                        progress=1.0,
+                        stage="Расчёт сохранён и готов к просмотру",
+                        run_id=recording.run_id,
+                        result=metadata,
+                    )
+            except Exception as exc:
+                with self.lock:
+                    self._calculation.update(
+                        status="error",
+                        stage="Расчёт не выполнен",
+                        error=str(exc),
+                    )
+            finally:
+                self.calculation_lock.release()
+
+        threading.Thread(target=worker, name="flight-calculation", daemon=True).start()
+        return copy.deepcopy(self._calculation)
+
+    def calculation_status(self) -> dict[str, Any]:
+        """Возвращает прогресс без ожидания завершения физического расчёта."""
+        with self.lock:
+            return copy.deepcopy(self._calculation)
+
+    def matching_result(self, config: dict[str, Any], seed: int, features: SimulationFeatures) -> dict[str, Any]:
+        """Возвращает карточку существующего идентичного расчёта, если он есть."""
+        key = recording_key(config, int(seed), features)
+        return {"match": self.store.find_match(key)}
 
     def preview_mission(self, config: dict[str, Any]) -> dict[str, Any]:
         """Проверяет геометрию редактора без запуска дорогой полётной симуляции."""
@@ -559,12 +669,11 @@ class SimulationManager:
         return {"scene": self._build_scene_payload(mission)}
 
     def apply_mission(self, config: dict[str, Any]) -> dict[str, Any]:
-        """Сохраняет новую карту и полностью пересчитывает её перед визуализацией."""
+        """Выбирает миссию и строит только геометрический предпросмотр."""
         mission = Mission(config)
         with self.lock:
             self.mission_config = mission.to_dict()
-            self._rebuild_recording()
-            return {"ok": True, "scene": self._terrain_cache, **self._session_payload()}
+            return {"ok": True, "mission": mission.to_dict(), "scene": self._build_scene_payload(mission)}
 
     def list_missions(self) -> list[dict[str, str]]:
         """Перечисляет корректные JSON-файлы пользовательских карт и миссий."""
@@ -595,7 +704,7 @@ class SimulationManager:
         return {"ok": True, "filename": filename, "name": mission.config["name"]}
 
     def load_mission(self, filename: str) -> dict[str, Any]:
-        """Загружает сохранение из разрешённого каталога и готовит новую запись."""
+        """Загружает только исходную миссию; физический расчёт запускается отдельно."""
         if Path(filename).name != filename or not filename.endswith(".json"):
             raise ValueError("Некорректное имя файла миссии")
         path = self.missions_dir / filename
@@ -606,24 +715,21 @@ class SimulationManager:
 
     def _packet_at(self, index: int) -> dict[str, Any]:
         """Возвращает независимую копию записанного кадра без изменения симуляции."""
-        self.playback_index = max(0, min(index, len(self.frames) - 1))
-        return copy.deepcopy(self.frames[self.playback_index])
+        recording = self._require_recording()
+        self.playback_index = max(0, min(index, len(recording.frames) - 1))
+        return copy.deepcopy(recording.frames[self.playback_index])
 
     def step(self, steps: int) -> dict[str, Any]:
-        """Сдвигает позицию воспроизведения; физические шаги здесь не вычисляются.
-
-        Аргумент сохранён в прежних единицах 0,005 с для совместимости интерфейса.
-        В траекторию попадают все записанные точки между прежним и новым кадром.
-        """
+        """Сдвигает позицию воспроизведения; физические шаги здесь не вычисляются."""
         steps = max(1, min(int(steps), 600))
         with self.lock:
-            self._require_recording()
-            old_time = self.frames[self.playback_index]["t"]
-            frame_step = max(1, round(steps * self.sim.dt / self.frame_period_s))
+            recording = self._require_recording()
+            old_time = recording.frames[self.playback_index]["t"]
+            frame_step = max(1, round(steps * recording.dt / recording.frame_period_s))
             pkt = self._packet_at(self.playback_index + frame_step)
             new_time = pkt["t"]
             new_logs = [
-                row for row in self.sim.logs
+                row for row in recording.logs
                 if old_time + 1e-9 < row["time_s"] <= new_time + 1e-9
             ]
             pkt["trail_true"] = [
@@ -636,32 +742,21 @@ class SimulationManager:
             ]
             return pkt
 
-    def reset(self, seed: int, features: SimulationFeatures) -> dict[str, Any]:
-        """Запускает новый полный расчёт с выбранными seed и каналами датчиков."""
-        with self.lock:
-            self.seed = int(seed)
-            self.features = features
-            self._rebuild_recording()
-            return self._session_payload()
-
-    def set_features(self, features: SimulationFeatures) -> dict[str, Any]:
-        """Пересчитывает всю запись, поскольку датчики влияют на прошлое и будущее."""
-        return self.reset(self.seed, features)
-
     def _with_full_trail(self, pkt: dict[str, Any]) -> dict[str, Any]:
         """Добавляет историю только до выбранного момента для мгновенной перемотки."""
+        recording = self._require_recording()
         end = 0
-        for index, row in enumerate(self.sim.logs):
+        for index, row in enumerate(recording.logs):
             if row["time_s"] > pkt["t"] + 1e-9:
                 break
             end = index + 1
-        logs = self.sim.logs[:max(1, end)]
+        logs = recording.logs[:max(1, end)]
         stride = max(1, len(logs) // 700)
         selected = logs[::stride]
         if selected[-1] is not logs[-1]:
             selected.append(logs[-1])
         pkt["all_events"] = [
-            event for event in self.sim.event_history if event["t"] <= pkt["t"] + 1e-9
+            event for event in recording.event_history if event["t"] <= pkt["t"] + 1e-9
         ]
         pkt["full_trail_true"] = [
             [round(r["true_x_m"], 2), round(r["true_y_m"], 2), round(r["true_z_m"], 2)]
@@ -679,24 +774,24 @@ class SimulationManager:
         if not math.isfinite(target_time_s) or target_time_s < 0:
             raise ValueError("Время на таймлайне должно быть неотрицательным числом")
         with self.lock:
-            self._require_recording()
-            index = round(target_time_s / self.frame_period_s)
+            recording = self._require_recording()
+            index = round(target_time_s / recording.frame_period_s)
             return self._with_full_trail(self._packet_at(index))
 
     def jump_to_obstacle(self, obstacle_number: int) -> dict[str, Any]:
         """Находит в журнале подход к препятствию и переводит туда воспроизведение."""
         with self.lock:
-            self._require_recording()
-            obs = next((o for o in self.sim.mission.obstacles if o.number == obstacle_number), None)
+            recording = self._require_recording()
+            obs = next((o for o in recording.mission.obstacles if o.number == obstacle_number), None)
             if obs is None:
                 return self._packet_at(self.playback_index)
             threshold = max(190.0, obs.radius_m + 80.0)
             candidates = [
-                row for row in self.sim.logs
+                row for row in recording.logs
                 if np.hypot(row["true_x_m"] - obs.x, row["true_y_m"] - obs.y) < threshold
             ]
             row = candidates[0] if candidates else min(
-                self.sim.logs,
+                recording.logs,
                 key=lambda item: np.hypot(item["true_x_m"] - obs.x, item["true_y_m"] - obs.y),
             )
             return self.seek(row["time_s"])
@@ -743,41 +838,62 @@ class GCSHandler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(length).decode("utf-8"))
 
     def do_GET(self) -> None:
-        """Обслуживает страницу, скрипты, инициализацию предрасчёта и список сохранённых миссий."""
-        if self.path in ("/", "/index.html"):
-            self._send_file(BASE_DIR / "gcs_ui.html", "text/html; charset=utf-8")
-        elif self.path == "/three.min.js":
-            self._send_file(BASE_DIR / "three.min.js", "application/javascript; charset=utf-8")
-        elif self.path == "/mission_editor.js":
-            self._send_file(BASE_DIR / "mission_editor.js", "application/javascript; charset=utf-8")
-        elif self.path == "/api/init":
-            self._send_json(MANAGER.get_init())
-        elif self.path == "/api/missions":
-            self._send_json({"missions": MANAGER.list_missions()})
-        else:
-            self.send_error(HTTPStatus.NOT_FOUND)
+        """Отдаёт статику и лёгкие состояния; ни один GET не запускает физический расчёт."""
+        path = urlsplit(self.path).path
+        try:
+            if path in ("/", "/index.html"):
+                self._send_file(BASE_DIR / "gcs_ui.html", "text/html; charset=utf-8")
+            elif path == "/three.min.js":
+                self._send_file(BASE_DIR / "three.min.js", "application/javascript; charset=utf-8")
+            elif path in {"/mission_editor.js", "/gcs_app.js", "/gcs_visualization.js"}:
+                self._send_file(BASE_DIR / path.lstrip("/"), "application/javascript; charset=utf-8")
+            elif path in {"/api/init", "/api/bootstrap"}:
+                self._send_json(MANAGER.get_bootstrap())
+            elif path == "/api/missions":
+                self._send_json({"missions": MANAGER.list_missions()})
+            elif path == "/api/results":
+                self._send_json({"results": MANAGER.store.list()})
+            elif path == "/api/calculation/status":
+                self._send_json(MANAGER.calculation_status())
+            else:
+                self.send_error(HTTPStatus.NOT_FOUND)
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+        except Exception as exc:
+            self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def do_POST(self) -> None:
         """Маршрутизирует пересчёт, воспроизведение, перемотку, редактор и сохранения с понятными ошибками."""
         try:
             body = self._read_body()
-            if self.path == "/api/step":
+            path = urlsplit(self.path).path
+            if path == "/api/step":
                 self._send_json(MANAGER.step(body.get("steps", 10)))
-            elif self.path == "/api/reset":
-                self._send_json(MANAGER.reset(body.get("seed", 42), SimulationFeatures.from_dict(body)))
-            elif self.path == "/api/features":
-                self._send_json(MANAGER.set_features(SimulationFeatures.from_dict(body)))
-            elif self.path == "/api/jump":
+            elif path in {"/api/calculate", "/api/reset"}:
+                self._send_json(MANAGER.start_calculation(
+                    body.get("mission", MANAGER.mission_config),
+                    body.get("seed", 42),
+                    SimulationFeatures.from_dict(body),
+                ), status=HTTPStatus.ACCEPTED)
+            elif path == "/api/results/match":
+                self._send_json(MANAGER.matching_result(
+                    body.get("mission", MANAGER.mission_config),
+                    body.get("seed", 42),
+                    SimulationFeatures.from_dict(body),
+                ))
+            elif path == "/api/results/load":
+                self._send_json(MANAGER.load_result(str(body.get("run_id", ""))))
+            elif path == "/api/jump":
                 self._send_json(MANAGER.jump_to_obstacle(int(body.get("obstacle_number", 1))))
-            elif self.path == "/api/seek":
+            elif path == "/api/seek":
                 self._send_json(MANAGER.seek(body.get("time_s", 0)))
-            elif self.path == "/api/mission":
+            elif path == "/api/mission":
                 self._send_json(MANAGER.apply_mission(body.get("mission", body)))
-            elif self.path == "/api/preview":
+            elif path == "/api/preview":
                 self._send_json(MANAGER.preview_mission(body.get("mission", body)))
-            elif self.path == "/api/missions/save":
+            elif path == "/api/missions/save":
                 self._send_json(MANAGER.save_mission(body.get("mission", body)))
-            elif self.path == "/api/missions/load":
+            elif path == "/api/missions/load":
                 self._send_json(MANAGER.load_mission(str(body.get("filename", ""))))
             else:
                 self.send_error(HTTPStatus.NOT_FOUND)

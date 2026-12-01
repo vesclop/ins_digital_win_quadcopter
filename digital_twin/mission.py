@@ -32,6 +32,9 @@ class Obstacle:
     height_m: float = 0.0
     deck_agl_m: float = 35.0
     side: str = "auto"
+    length_m: float = 340.0
+    width_m: float = 70.0
+    angle_deg: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -85,13 +88,13 @@ DEFAULT_MISSION_CONFIG: dict[str, Any] = {
     ],
     "obstacles": [
         {"number": 1, "name": "Запретная зона", "kind": "no_fly", "x": 600.0, "y": 0.0, "radius_m": 65.0, "height_m": 130.0, "extra_path_fraction": 0.20, "side": "left"},
-        {"number": 2, "name": "Вертикальный облёт 1", "kind": "vertical", "x": 1200.0, "y": 0.0, "radius_m": 35.0, "height_m": 30.0, "extra_path_fraction": 0.04},
-        {"number": 3, "name": "Вертикальный облёт 2", "kind": "vertical", "x": 1800.0, "y": 0.0, "radius_m": 35.0, "height_m": 30.0, "extra_path_fraction": 0.04},
-        {"number": 4, "name": "Вертикальный облёт 3", "kind": "vertical", "x": 2400.0, "y": 0.0, "radius_m": 35.0, "height_m": 30.0, "extra_path_fraction": 0.04},
-        {"number": 5, "name": "Поворот на 4 %", "kind": "horizontal", "x": 3000.0, "y": 0.0, "radius_m": 30.0, "height_m": 48.0, "extra_path_fraction": 0.04, "side": "left"},
-        {"number": 6, "name": "Поворот на 5 %", "kind": "horizontal", "x": 3600.0, "y": 0.0, "radius_m": 30.0, "height_m": 48.0, "extra_path_fraction": 0.05, "side": "right"},
-        {"number": 7, "name": "Поворот на 6 %", "kind": "horizontal", "x": 4200.0, "y": 0.0, "radius_m": 30.0, "height_m": 48.0, "extra_path_fraction": 0.06, "side": "right"},
-        {"number": 8, "name": "Стальной мост", "kind": "bridge", "x": 4800.0, "y": 0.0, "radius_m": 45.0, "height_m": 35.0, "deck_agl_m": 35.0, "extra_path_fraction": 0.04},
+        {"number": 2, "name": "Вертикальный облёт 1", "kind": "vertical", "x": 1200.0, "y": 0.0, "radius_m": 35.0, "height_m": 70.0, "extra_path_fraction": 0.04},
+        {"number": 3, "name": "Вертикальный облёт 2", "kind": "vertical", "x": 1800.0, "y": 0.0, "radius_m": 35.0, "height_m": 70.0, "extra_path_fraction": 0.04},
+        {"number": 4, "name": "Вертикальный облёт 3", "kind": "vertical", "x": 2400.0, "y": 0.0, "radius_m": 35.0, "height_m": 70.0, "extra_path_fraction": 0.04},
+        {"number": 5, "name": "Поворот на 4 %", "kind": "horizontal", "x": 3000.0, "y": 0.0, "radius_m": 30.0, "height_m": 110.0, "extra_path_fraction": 0.04, "side": "left"},
+        {"number": 6, "name": "Поворот на 5 %", "kind": "horizontal", "x": 3600.0, "y": 0.0, "radius_m": 30.0, "height_m": 110.0, "extra_path_fraction": 0.05, "side": "right"},
+        {"number": 7, "name": "Поворот на 6 %", "kind": "horizontal", "x": 4200.0, "y": 0.0, "radius_m": 30.0, "height_m": 110.0, "extra_path_fraction": 0.06, "side": "right"},
+        {"number": 8, "name": "Стальной мост", "kind": "bridge", "x": 4800.0, "y": 0.0, "radius_m": 45.0, "height_m": 45.0, "deck_agl_m": 45.0, "length_m": 340.0, "width_m": 70.0, "angle_deg": 90.0, "extra_path_fraction": 0.04},
     ],
 }
 
@@ -110,6 +113,16 @@ def _finite_number(value: Any, name: str, minimum: float, maximum: float) -> flo
     if not np.isfinite(result) or not minimum <= result <= maximum:
         raise ValueError(f"Параметр {name} должен быть в диапазоне {minimum}…{maximum}")
     return result
+
+
+def bridge_coordinates(obstacle: Obstacle, x: Any, y: Any) -> tuple[Any, Any]:
+    """Переводит ENU в оси моста: вдоль проезжей части и поперёк неё."""
+    angle = obstacle.angle_deg * pi / 180.0
+    dx = np.asarray(x) - obstacle.x
+    dy = np.asarray(y) - obstacle.y
+    along = dx * np.cos(angle) + dy * np.sin(angle)
+    across = -dx * np.sin(angle) + dy * np.cos(angle)
+    return along, across
 
 
 class Terrain:
@@ -136,7 +149,7 @@ class Terrain:
                 16.0 * np.exp(-((x_array - 1200.0) / 120.0) ** 2 - (y_array / 150.0) ** 2)
                 + 20.0 * np.exp(-((x_array - 1800.0) / 130.0) ** 2 - (y_array / 170.0) ** 2)
                 + 13.0 * np.exp(-((x_array - 2400.0) / 110.0) ** 2 - (y_array / 140.0) ** 2)
-                - 28.0 * np.exp(-((x_array - 4800.0) / 105.0) ** 2 - (y_array / 850.0) ** 2)
+                - 28.0 * np.exp(-((x_array - 4800.0) / 850.0) ** 2 - (y_array / 105.0) ** 2)
             )
         else:
             for obstacle in self.obstacles:
@@ -147,10 +160,8 @@ class Terrain:
                     )
             for obstacle in self.obstacles:
                 if obstacle.kind == "bridge":
-                    height = height - 28.0 * np.exp(
-                        -((x_array - obstacle.x) / 105.0) ** 2
-                        -((y_array - obstacle.y) / 850.0) ** 2
-                    )
+                    along, across = bridge_coordinates(obstacle, x_array, y_array)
+                    height = height - 28.0 * np.exp(-(along / 105.0) ** 2 - (across / 850.0) ** 2)
         return float(height) if height.ndim == 0 else height
 
     def map_height(self, x, y):
@@ -163,7 +174,14 @@ class Terrain:
     def vio_available(self, x: float, y: float) -> bool:
         """Определяет доступность VIO по слаботекстурированному полю и тени моста."""
         low_texture_field = 2550.0 < x < 2750.0 if self.assignment else False
-        bridge_shadow = any(abs(x - o.x) < 145.0 and abs(y - o.y) < 180.0 for o in self.obstacles if o.kind == "bridge")
+        bridge_shadow = False
+        for obstacle in self.obstacles:
+            if obstacle.kind != "bridge":
+                continue
+            along, across = bridge_coordinates(obstacle, x, y)
+            if abs(along) < obstacle.length_m / 2.0 + 10.0 and abs(across) < obstacle.width_m / 2.0 + 10.0:
+                bridge_shadow = True
+                break
         return not (low_texture_field or bridge_shadow)
 
     def magnetic_disturbance_enu_ut(self, x: float, y: float) -> np.ndarray:
@@ -258,6 +276,9 @@ class Mission:
             obstacle["height_m"] = _finite_number(obstacle.get("height_m", 40.0), "высота", 1.0, 1000.0)
             obstacle["extra_path_fraction"] = _finite_number(obstacle.get("extra_path_fraction", 0.05), "удлинение", 0.0, 1.0)
             obstacle["deck_agl_m"] = _finite_number(obstacle.get("deck_agl_m", 35.0), "высота моста", 10.0, 200.0)
+            obstacle["length_m"] = _finite_number(obstacle.get("length_m", 340.0), "длина моста", 40.0, 1000.0)
+            obstacle["width_m"] = _finite_number(obstacle.get("width_m", 70.0), "ширина моста", 10.0, 200.0)
+            obstacle["angle_deg"] = _finite_number(obstacle.get("angle_deg", 0.0), "поворот моста", -180.0, 180.0)
             obstacle["side"] = obstacle.get("side", "auto") if obstacle.get("side", "auto") in {"left", "right", "auto"} else "auto"
         return result
 
@@ -275,6 +296,9 @@ class Mission:
             item["height_m"],
             item["deck_agl_m"],
             item["side"],
+            item["length_m"],
+            item["width_m"],
+            item["angle_deg"],
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -288,6 +312,25 @@ class Mission:
         if bridge is None:
             return float("nan")
         return self.terrain.height(bridge.x, bridge.y) + bridge.deck_agl_m
+
+    @staticmethod
+    def is_under_bridge_footprint(obstacle: Obstacle, x: float, y: float, margin_m: float = 0.0) -> bool:
+        """Проверяет только реальный прямоугольник деки с учётом её поворота."""
+        along, across = bridge_coordinates(obstacle, x, y)
+        return (
+            abs(float(along)) <= obstacle.length_m / 2.0 + margin_m
+            and abs(float(across)) <= obstacle.width_m / 2.0 + margin_m
+        )
+
+    def is_over_water(self, x: float, y: float) -> bool:
+        """Определяет реку поперёк каждого моста, а не произвольный квадрат вокруг него."""
+        for obstacle in self.obstacles:
+            if obstacle.kind != "bridge":
+                continue
+            along, across = bridge_coordinates(obstacle, x, y)
+            if abs(float(along)) < 140.0 and abs(float(across)) < 420.0:
+                return True
+        return False
 
     @staticmethod
     def _polyline_length(points: np.ndarray) -> float:
@@ -390,10 +433,23 @@ class Mission:
                 distance = float(np.linalg.norm(closest - np.array([obstacle.x, obstacle.y])))
                 if 0.0 < along < length and distance <= obstacle.radius_m + self.settings["clearance_m"]:
                     crossings.append((along, obstacle))
-            for _, obstacle in sorted(crossings, key=lambda item: item[0]):
+            crossings.sort(key=lambda item: item[0])
+            for crossing_index, (along, obstacle) in enumerate(crossings):
                 handled.add(obstacle.number)
+                current = waypoints[-1]
+                current_a = np.array([current.x, current.y, current.z])
+                if crossing_index + 1 < len(crossings):
+                    next_along = crossings[crossing_index + 1][0]
+                    safe_length = 2.0 * (obstacle.radius_m + self.settings["clearance_m"]) + 60.0
+                    local_along = min(along + safe_length, (along + next_along) / 2.0)
+                    local_b = a + np.array([direction[0], direction[1], 0.0]) * local_along
+                    local_b[2] = a[2] + local_along / length * (b[2] - a[2])
+                else:
+                    local_b = b
+                if np.linalg.norm(local_b[:2] - current_a[:2]) < 1e-6:
+                    continue
                 if obstacle.kind in {"no_fly", "horizontal"}:
-                    detour, direct_length, detour_length = self._tangent_detour(a, b, obstacle)
+                    detour, direct_length, detour_length = self._tangent_detour(current_a, local_b, obstacle)
                     first_index = len(waypoints) - 1
                     waypoints.extend(detour)
                     events.append(RouteEvent(
@@ -403,7 +459,7 @@ class Mission:
                         (first_index, first_index + len(detour) // 2, first_index + len(detour) - 1),
                     ))
                     continue
-                entry, middle, exit_point, event = self._detour_for_obstacle(a, b, obstacle)
+                entry, middle, exit_point, event = self._detour_for_obstacle(current_a, local_b, obstacle)
                 if np.linalg.norm(np.array([entry.x, entry.y, entry.z]) - np.array([waypoints[-1].x, waypoints[-1].y, waypoints[-1].z])) > 0.1:
                     waypoints.append(entry)
                 first_index = len(waypoints) - 1
@@ -516,7 +572,10 @@ class Mission:
             direct_length = 2.0 * height_change / sqrt((1.0 + extra) ** 2 - 1.0)
         else:
             direct_length = max(160.0, 2.0 * (obstacle.radius_m + 50.0))
-        half_length = min(direct_length / 2.0, length * 0.42)
+        center_along = float((center - a[:2]) @ direction)
+        available_before = max(5.0, center_along - 5.0)
+        available_after = max(5.0, length - center_along - 5.0)
+        half_length = min(direct_length / 2.0, length * 0.42, available_before, available_after)
         direct_length = half_length * 2.0
         entry_xy = center - direction * half_length
         exit_xy = center + direction * half_length
@@ -612,11 +671,22 @@ class Mission:
                     z = max(z, self.terrain.height(x, y) + minimum_agl)
                 elif obstacle.kind == "vertical" and distance < obstacle.radius_m + 4.0:
                     z = max(z, self.terrain.height(x, y) + obstacle.height_m + self.settings["clearance_m"])
-                elif obstacle.kind == "bridge" and abs(dx) < obstacle.radius_m + 140.0 and abs(dy) < 170.0:
-                    deck = self.terrain.height(obstacle.x, obstacle.y) + obstacle.deck_agl_m
-                    transition = min(1.0, max(0.0, (obstacle.radius_m + 140.0 - abs(dx)) / 140.0))
-                    ceiling = deck - 12.0 + (1.0 - transition) * 60.0
-                    z = min(z, ceiling)
+                elif obstacle.kind == "bridge":
+                    along, across = bridge_coordinates(obstacle, x, y)
+                    along_limit = obstacle.length_m / 2.0
+                    across_limit = obstacle.width_m / 2.0
+                    if abs(along) < along_limit + 100.0 and abs(across) < across_limit + 80.0:
+                        deck = self.terrain.height(obstacle.x, obstacle.y) + obstacle.deck_agl_m
+                        along_transition = min(1.0, max(0.0, (along_limit + 100.0 - abs(along)) / 100.0))
+                        across_transition = min(1.0, max(0.0, (across_limit + 80.0 - abs(across)) / 80.0))
+                        transition = min(along_transition, across_transition)
+                        ceiling = deck - 12.0 + (1.0 - transition) * 60.0
+                        if self.is_under_bridge_footprint(obstacle, x, y) and ground + minimum_agl > deck - 1.5:
+                            raise ValueError(f"У моста «{obstacle.name}» недостаточно высоты между рельефом и декой")
+                        bridge_floor_agl = min(5.0, max(minimum_agl, deck - ground - 2.0))
+                        ceiling = min(deck - 1.5, max(ceiling, ground + bridge_floor_agl))
+                        z = min(z, ceiling)
+            z = max(z, self.terrain.height(x, y) + minimum_agl)
             adjusted.append(Waypoint(x, y, z, point.speed_m_s, point.label, point.obstacle_number))
         self.waypoints = adjusted
 
@@ -634,7 +704,16 @@ class Mission:
                 return obstacle.name
             if obstacle.kind in {"vertical", "horizontal"} and distance < obstacle.radius_m and z < ground + obstacle.height_m:
                 return obstacle.name
-            if obstacle.kind == "bridge" and abs(x - obstacle.x) < obstacle.radius_m and abs(y - obstacle.y) < 170.0:
-                if ground + obstacle.deck_agl_m <= z <= ground + obstacle.deck_agl_m + 12.0:
+            if obstacle.kind == "bridge":
+                deck = ground + obstacle.deck_agl_m
+                if self.is_under_bridge_footprint(obstacle, x, y) and deck <= z <= deck + 12.0:
                     return obstacle.name
+                along, across = bridge_coordinates(obstacle, x, y)
+                for pier_along in (-obstacle.length_m * 0.28, obstacle.length_m * 0.28):
+                    for pier_across in (-obstacle.width_m / 2.0 + 8.0, obstacle.width_m / 2.0 - 8.0):
+                        if abs(along - pier_along) < 5.0 and abs(across - pier_across) < 5.0 and z < deck:
+                            return obstacle.name
+                for abutment_along in (-obstacle.length_m / 2.0 + 7.0, obstacle.length_m / 2.0 - 7.0):
+                    if abs(along - abutment_along) < 7.0 and abs(across) < obstacle.width_m / 2.0 and z < deck:
+                        return obstacle.name
         return None

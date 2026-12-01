@@ -1,11 +1,3 @@
-/**
- * Редактор карты и миссии единой наземной станции.
- *
- * Файл отвечает за создание и перетаскивание КТ и препятствий, настройки ландшафта,
- * скорости и АКБ, 2D-предпросмотр безопасного маршрута, импорт/экспорт и сохранения.
- * Он не рассчитывает физику: команда применения карты ждёт полный серверный расчёт,
- * после чего станция показывает итоговый отчёт и записанную 3D-визуализацию.
- */
 (() => {
   "use strict";
 
@@ -13,232 +5,142 @@
     mission: null,
     defaultMission: null,
     preview: null,
+    previewStale: false,
     tool: "select",
     selected: null,
     dragging: null,
+    panning: null,
     previewTimer: null,
-    previewSequence: 0,
+    previewRevision: 0,
+    previewController: null,
+    view: { zoom: 1, centerX: null, centerY: null },
+    callbacks: {},
+    root: null,
+    resizeObserver: null,
   };
-
-  /** Создаёт глубокую JSON-копию, чтобы редактирование не меняло исходный объект. */
   const clone = value => JSON.parse(JSON.stringify(value));
-  /** Сокращённый поиск единственного DOM-элемента по CSS-селектору. */
-  const $ = selector => document.querySelector(selector);
-  /** Экранирует пользовательский текст перед безопасной вставкой в HTML. */
-  const esc = value => String(value).replace(/[&<>"']/g, char => ({
+  const $ = selector => state.root?.querySelector(selector) || document.querySelector(selector);
+  const $$ = selector => [...state.root.querySelectorAll(selector)];
+  const esc = value => String(value ?? "").replace(/[&<>"']/g, char => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
   })[char]);
 
-  /** Читает вложенный параметр миссии по пути вида `settings.cruise_speed_m_s`. */
-  function getPath(object, path) {
-    return path.split(".").reduce((value, key) => value[key], object);
-  }
-
-  /** Записывает отредактированное значение во вложенное поле конфигурации миссии. */
-  function setPath(object, path, value) {
-    const keys = path.split(".");
-    const last = keys.pop();
-    const target = keys.reduce((item, key) => item[key], object);
-    target[last] = value;
-  }
-
-  /** Выполняет JSON-запрос к серверу и превращает HTTP/API-ошибки в понятное исключение. */
-  async function api(path, body, method = "POST") {
-    const response = await fetch(path, method === "GET" ? undefined : {
-      method,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+  async function api(path, body, signal) {
+    const response = await fetch(path, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal,
     });
     const data = await response.json();
     if (!response.ok || data.error) throw new Error(data.error || `HTTP ${response.status}`);
     return data;
   }
 
-  /** Показывает состояние сохранения, проверки или расчёта в нижней строке редактора. */
   function status(text, error = false) {
     const element = $("#editor-status");
+    if (!element) return;
     element.textContent = text;
-    element.style.color = error ? "#f87171" : "#7dd3fc";
+    element.style.color = error ? "var(--err)" : "var(--muted)";
   }
 
-  /** Создаёт редактор, стили, кнопки и обработчики, связывая его с общей станцией. */
+  function getPath(object, path) {
+    return path.split(".").reduce((value, key) => value[key], object);
+  }
+
+  function setPath(object, path, value) {
+    const keys = path.split(".");
+    const last = keys.pop();
+    keys.reduce((item, key) => item[key], object)[last] = value;
+  }
+
+  function inputField(label, path) {
+    return `<div class="editor-field"><label>${esc(label)}</label><input class="cfg-input" data-path="${path}" type="number" step="any"></div>`;
+  }
+
   function buildUI() {
     const style = document.createElement("style");
     style.textContent = `
-      #topbar { overflow-x: auto; }
-      #btn-editor { border-color: #10b981; white-space: nowrap; }
-      .editor-overlay { display:none; position:fixed; inset:0; z-index:100; background:rgba(2,6,23,.82); backdrop-filter:blur(8px); padding:22px; }
-      .editor-overlay.open { display:flex; }
-      .editor-shell { width:100%; max-width:1500px; margin:auto; height:100%; min-height:0; display:flex; flex-direction:column; background:#0d1524; color:#e2e8f0; border:1px solid #334155; border-radius:14px; overflow:hidden; box-shadow:0 24px 80px #0008; font-family:var(--sans); }
-      .editor-header { display:flex; align-items:center; gap:12px; padding:12px 16px; background:#111e32; border-bottom:1px solid #334155; }
-      .editor-header h2 { font-size:17px; white-space:nowrap; }
-      .editor-header input { flex:1; min-width:180px; font-size:15px; font-weight:600; }
-      .editor-shell input, .editor-shell select { width:100%; min-width:0; cursor:text; }
-      .editor-shell select { cursor:pointer; }
-      .editor-shell button.small { padding:4px 7px; }
-      .editor-actions { display:flex; flex-wrap:wrap; align-items:center; gap:7px; padding:9px 14px; border-bottom:1px solid #26364d; background:#0b1423; }
-      .editor-actions .grow { flex:1; min-width:190px; display:flex; gap:6px; }
-      .editor-body { flex:1; min-height:0; display:grid; grid-template-columns:minmax(500px,1fr) 420px; }
-      .editor-map-column { min-width:0; min-height:0; display:flex; flex-direction:column; padding:12px; gap:9px; }
+      .editor-shell { background:var(--surface); border:1px solid var(--border); border-radius:11px; overflow:hidden; }
+      .editor-header { display:flex; flex-wrap:wrap; align-items:center; gap:9px; padding:13px 15px; border-bottom:1px solid var(--border); }
+      .editor-header h2 { margin:0; font-size:16px; }
+      .editor-header input { flex:1; min-width:180px; }
+      .editor-actions { display:flex; flex-wrap:wrap; gap:7px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--border); background:#0e1620; }
+      .editor-body { display:grid; grid-template-columns:minmax(450px,1fr) 390px; min-height:620px; }
+      .editor-map-column { min-width:0; padding:12px; display:flex; flex-direction:column; gap:9px; }
       .editor-tools { display:flex; flex-wrap:wrap; gap:5px; }
-      .editor-tools button.active { background:#075985; border-color:#38bdf8; }
-      #editor-canvas { width:100%; flex:1; min-height:300px; display:block; background:#101b28; border:1px solid #334155; border-radius:9px; cursor:crosshair; touch-action:none; }
-      .editor-map-info { display:flex; gap:18px; flex-wrap:wrap; color:#94a3b8; font:12px var(--mono); }
-      .editor-side { min-height:0; overflow-y:auto; padding:11px; border-left:1px solid #334155; background:#101a2b; }
-      .editor-section { margin-bottom:13px; padding:10px; border:1px solid #293b53; border-radius:9px; background:#0c1626; }
-      .editor-section h3 { font-size:12px; color:#bae6fd; margin-bottom:8px; text-transform:uppercase; letter-spacing:.04em; }
+      .editor-tools button.active { border-color:var(--accent); color:var(--accent); }
+      .editor-canvas-wrap { position:relative; flex:1; min-height:450px; }
+      #editor-canvas { width:100%; height:100%; display:block; background:#0c151e; border:1px solid var(--border); border-radius:8px; touch-action:none; }
+      .editor-view-controls { position:absolute; right:10px; top:10px; display:flex; gap:4px; }
+      .editor-view-controls button { padding:4px 9px; background:#111923df; }
+      .editor-map-info { display:flex; flex-wrap:wrap; gap:15px; color:var(--muted); font:11px var(--mono); }
+      .editor-help { color:var(--muted); font-size:11px; line-height:1.45; }
+      #editor-compliance { max-height:105px; overflow:auto; font:10.5px/1.5 var(--mono); color:#a7f3d0; }
+      .editor-side { min-height:0; max-height:700px; overflow-y:auto; padding:11px; border-left:1px solid var(--border); background:#0e1620; }
+      .editor-section { margin-bottom:11px; padding:11px; border:1px solid var(--border); border-radius:8px; background:var(--surface); }
+      .editor-section h3 { margin:0 0 9px; font-size:12px; color:#bae6fd; }
       .editor-form-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:7px; }
-      .editor-field label { display:block; font-size:10px; color:#8ea0bc; margin-bottom:3px; }
-      .editor-field input { padding:4px 6px; }
-      .editor-list { display:flex; flex-direction:column; gap:7px; }
-      .editor-row { padding:7px; border:1px solid #2a3c54; border-radius:7px; background:#111d30; }
-      .editor-row.selected { border-color:#38bdf8; box-shadow:0 0 0 1px #38bdf844; }
-      .editor-row-head { display:flex; align-items:center; gap:5px; margin-bottom:6px; }
-      .editor-row-head strong { flex:1; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-      .editor-row-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:5px; }
-      .editor-row-grid label { font-size:9px; color:#7f93af; }
-      .editor-row-grid input, .editor-row-grid select { display:block; margin-top:2px; padding:3px 4px; font-size:11px; }
-      #editor-compliance { max-height:130px; overflow:auto; font:10.5px var(--mono); color:#a7f3d0; line-height:1.45; }
-      #editor-status { margin-left:auto; font:11px var(--mono); }
-      .editor-help { color:#8ea0bc; font-size:11px; line-height:1.4; }
-      @media (max-width:1000px) { .editor-body { grid-template-columns:1fr 350px; } .editor-overlay { padding:6px; } .editor-header h2 { display:none; } }
+      .editor-field label, .selected-field label { display:block; font-size:10px; color:var(--muted); margin-bottom:3px; }
+      .editor-field input, .selected-field input, .selected-field select { width:100%; min-width:0; padding:5px 6px; }
+      .editor-list { display:flex; flex-direction:column; gap:5px; }
+      .editor-list-row { display:flex; align-items:center; gap:5px; padding:6px 7px; border:1px solid var(--border); border-radius:6px; background:var(--surface-2); cursor:pointer; }
+      .editor-list-row.selected { border-color:var(--accent); }
+      .editor-list-row strong { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:11px; }
+      .editor-list-row button { padding:2px 6px; font-size:10px; }
+      .selected-grid { display:grid; grid-template-columns:repeat(2,1fr); gap:7px; }
+      .selected-field.full { grid-column:1/-1; }
+      .editor-footer { display:flex; gap:12px; align-items:center; padding:9px 14px; border-top:1px solid var(--border); }
+      #editor-status { margin-left:auto; text-align:right; }
+      @media(max-width:1050px) { .editor-body { grid-template-columns:1fr; } .editor-side { max-height:none; border-left:0; border-top:1px solid var(--border); } .editor-canvas-wrap { height:500px; } }
+      @media(max-width:650px) { .editor-body { display:block; } .editor-form-grid { grid-template-columns:repeat(2,1fr); } .editor-canvas-wrap { min-height:400px; } }
     `;
     document.head.appendChild(style);
-
-    const openButton = document.createElement("button");
-    openButton.id = "btn-editor";
-    openButton.textContent = "Карта и миссия";
-    openButton.title = "Создание, выбор и сохранение карты с маршрутом";
-    $("#btn-reset").after(openButton);
-    openButton.onclick = openEditor;
-
-    const overlay = document.createElement("div");
-    overlay.id = "mission-editor";
-    overlay.className = "editor-overlay";
-    overlay.innerHTML = `
+    state.root.innerHTML = `
       <div class="editor-shell">
-        <div class="editor-header">
-          <h2>Редактор карты и миссии</h2>
-          <input id="editor-name" data-path="name" data-type="string" value="" aria-label="Название миссии">
-          <button id="editor-close">Закрыть</button>
-        </div>
-        <div class="editor-actions">
-          <div class="grow"><select id="editor-saved"><option value="">Сохранённые миссии...</option></select><button id="editor-load">Выбрать</button></div>
-          <button id="editor-demo">Демо по ТЗ</button><button id="editor-new">Новая карта</button>
-          <button id="editor-import">Импорт</button><button id="editor-export">Экспорт JSON</button>
-          <button id="editor-save">Сохранить</button><button id="editor-apply" class="primary">Сохранить и открыть в 3D</button>
-          <input id="editor-file" type="file" accept=".json,application/json" hidden>
-        </div>
+        <div class="editor-header"><h2>Редактор карты</h2><input id="editor-name" type="text" aria-label="Название миссии"><button id="editor-save">Сохранить миссию</button><button id="editor-export">Экспорт JSON</button></div>
+        <div class="editor-actions"><button id="editor-demo">Демо по ТЗ</button><button id="editor-new">Новая карта</button><button id="editor-import">Импорт</button><input id="editor-file" type="file" accept=".json,application/json" hidden><span class="spacer"></span><span class="editor-help">Изменения проверяются без физического расчёта</span></div>
         <div class="editor-body">
           <div class="editor-map-column">
-            <div class="editor-tools">
-              <button data-tool="select" class="active">Выбор / перемещение</button><button data-tool="waypoint">+ Контрольная точка</button>
-              <button data-tool="no_fly">+ Запретная зона</button><button data-tool="vertical">+ Облёт сверху</button>
-              <button data-tool="horizontal">+ Горизонтальный облёт</button><button data-tool="bridge">+ Мост</button>
-            </div>
-            <canvas id="editor-canvas" width="1000" height="600"></canvas>
-            <div class="editor-map-info"><span id="editor-length">Длина: —</span><span id="editor-time">Оценка времени: —</span><span>Зелёные: КТ · синий: сглаженный маршрут</span></div>
-            <div class="editor-help">Выберите инструмент и нажмите на карту. В режиме выбора объекты можно перетаскивать. Высоты КТ задаются над рельефом (AGL). Запретные зоны обходятся по кратчайшей касательной дуге с заданным запасом; на манёврах скорость снижается.</div>
+            <div class="editor-tools"><button data-tool="select" class="active">Выбор и перемещение</button><button data-tool="waypoint">+ Точка на участок</button><button data-tool="no_fly">+ Запретная зона</button><button data-tool="vertical">+ Облёт сверху</button><button data-tool="horizontal">+ Горизонтальный облёт</button><button data-tool="bridge">+ Мост</button></div>
+            <div class="editor-canvas-wrap"><canvas id="editor-canvas"></canvas><div class="editor-view-controls"><button id="editor-zoom-out" title="Уменьшить">−</button><button id="editor-fit" title="Показать всю миссию">Вся карта</button><button id="editor-zoom-in" title="Увеличить">+</button></div></div>
+            <div class="editor-map-info"><span id="editor-length">Длина: —</span><span id="editor-time">Оценка: —</span><span id="editor-coordinates">X — · Y —</span></div>
+            <div class="editor-help">Колесо — масштаб. Перетаскивание пустого места — панорама. Инструмент «Точка на участок» вставляет точку между ближайшими существующими точками.</div>
             <div id="editor-compliance"></div>
           </div>
           <aside class="editor-side">
             <section class="editor-section"><h3>Ландшафт и полёт</h3><div class="editor-form-grid">
-              ${inputField("Основание Z, м", "terrain.base_height_m")}
-              ${inputField("Волны, м", "terrain.relief_amplitude_m")}
-              ${inputField("Детали, м", "terrain.detail_amplitude_m")}
-              ${inputField("Крейсерская AGL, м", "settings.cruise_agl_m")}
-              ${inputField("Скорость, м/с", "settings.cruise_speed_m_s")}
-              ${inputField("Запас, м", "settings.clearance_m")}
-              ${inputField("X min", "bounds.x_min")}${inputField("X max", "bounds.x_max")}
-              ${inputField("Y min", "bounds.y_min")}${inputField("Y max", "bounds.y_max")}
+              ${inputField("Основание Z, м", "terrain.base_height_m")}${inputField("Волны, м", "terrain.relief_amplitude_m")}${inputField("Детали, м", "terrain.detail_amplitude_m")}
+              ${inputField("Наклон, м/м", "terrain.slope_m_per_m")}${inputField("Крейсерская AGL, м", "settings.cruise_agl_m")}${inputField("Скорость, м/с", "settings.cruise_speed_m_s")}
+              ${inputField("Скорость манёвра", "settings.maneuver_speed_m_s")}${inputField("Запас, м", "settings.clearance_m")}
+              ${inputField("X min", "bounds.x_min")}${inputField("X max", "bounds.x_max")}${inputField("Y min", "bounds.y_min")}${inputField("Y max", "bounds.y_max")}
             </div></section>
-            <section class="editor-section"><h3>Батарея и безопасность</h3><div class="editor-form-grid">
-              ${inputField("Начальный заряд, %", "settings.initial_soc_pct")}
-              ${inputField("Резерв, %", "settings.reserve_pct")}
-              ${inputField("Аварийная посадка, %", "settings.critical_soc_pct")}
-            </div><p class="editor-help" style="margin-top:7px">При резерве выдаётся предупреждение. При критическом заряде маршрут прекращается, и дрон вертикально садится с ограниченной скоростью.</p></section>
+            <section class="editor-section"><h3>Батарея и безопасность</h3><div class="editor-form-grid">${inputField("Начальный заряд, %", "settings.initial_soc_pct")}${inputField("Резерв, %", "settings.reserve_pct")}${inputField("Аварийная посадка, %", "settings.critical_soc_pct")}</div></section>
+            <section class="editor-section"><h3>Выбранный объект</h3><div id="editor-selected"><span class="editor-help">Выберите точку или препятствие на карте либо в списке.</span></div></section>
             <section class="editor-section"><h3>Контрольные точки (<span id="editor-wp-count">0</span>)</h3><div id="editor-waypoints" class="editor-list"></div></section>
             <section class="editor-section"><h3>Препятствия (<span id="editor-obstacle-count">0</span>)</h3><div id="editor-obstacles" class="editor-list"></div></section>
           </aside>
         </div>
-        <div class="editor-actions"><span class="editor-help">Файл содержит ландшафт, КТ, препятствия, настройки полёта и АКБ.</span><span id="editor-status">Готово</span></div>
+        <div class="editor-footer"><span class="editor-help">Сохраняется миссия, а не результат. Расчёт запускается на отдельной вкладке.</span><span id="editor-status">Готово</span></div>
       </div>`;
-    document.body.appendChild(overlay);
-
-    $("#editor-close").onclick = closeEditor;
-    $("#editor-demo").onclick = () => setMission(clone(state.defaultMission));
-    $("#editor-new").onclick = newMission;
-    $("#editor-save").onclick = async () => {
-      try { await saveMission(); } catch (error) { status(error.message, true); }
-    };
-    $("#editor-apply").onclick = saveAndApply;
-    $("#editor-load").onclick = loadSaved;
-    $("#editor-export").onclick = exportMission;
-    $("#editor-import").onclick = () => $("#editor-file").click();
-    $("#editor-file").onchange = importMission;
-    document.querySelectorAll("[data-tool]").forEach(button => {
-      button.onclick = () => {
-        state.tool = button.dataset.tool;
-        document.querySelectorAll("[data-tool]").forEach(item => item.classList.toggle("active", item === button));
-        $("#editor-canvas").style.cursor = state.tool === "select" ? "default" : "crosshair";
-      };
-    });
-    document.querySelectorAll(".cfg-input, #editor-name").forEach(input => {
-      input.addEventListener("change", () => {
-        setPath(state.mission, input.dataset.path, input.dataset.type === "number" ? Number(input.value) : input.value);
-        schedulePreview();
-      });
-    });
-    bindCanvas();
-    document.addEventListener("keydown", event => {
-      if (event.key === "Escape") closeEditor();
-    });
   }
 
-  /** Создаёт числовое поле настройки, связанное с путём в JSON миссии. */
-  function inputField(label, path) {
-    return `<div class="editor-field"><label>${label}</label><input class="cfg-input" data-path="${path}" data-type="number" type="number" step="any"></div>`;
-  }
-
-  /** Загружает текущую и демонстрационную миссии, сохранения и первый 2D-предпросмотр. */
-  async function init() {
-    buildUI();
-    try {
-      const data = await api("/api/init", null, "GET");
-      state.mission = data.mission;
-      state.defaultMission = data.default_mission;
-      state.preview = data.scene;
-      renderConfig();
-      renderSaved(data.saved_missions || []);
-      drawMap();
-      updateSummary();
-    } catch (error) {
-      status(error.message, true);
-    }
-  }
-
-  /** Открывает редактор, ставит воспроизведение на паузу и обновляет предпросмотр. */
-  function openEditor() {
-    $("#mission-editor").classList.add("open");
-    window.dispatchEvent(new Event("mission-editor-open"));
-    renderConfig();
+  function markChanged(custom = true) {
+    if (custom && state.mission.scenario === "assignment") state.mission.scenario = "custom";
+    state.previewStale = true;
+    state.callbacks.onMissionChange?.(state.mission);
+    renderLists();
+    renderSelected();
+    drawMap();
     schedulePreview();
   }
 
-  /** Скрывает редактор без удаления введённых, но ещё не применённых данных. */
-  function closeEditor() {
-    $("#mission-editor").classList.remove("open");
-  }
-
-  /** Заменяет редактируемую миссию и заново строит элементы управления и маршрут. */
   function setMission(mission) {
-    state.mission = mission;
+    state.mission = clone(mission);
     state.selected = null;
+    state.preview = null;
+    resetView();
     renderConfig();
     schedulePreview();
   }
 
-  /** Создаёт простую пользовательскую карту со стартом, посадкой и пустым списком препятствий. */
   function newMission() {
     const mission = clone(state.defaultMission);
     mission.scenario = "custom";
@@ -252,293 +154,305 @@
     ];
     mission.obstacles = [];
     setMission(mission);
+    state.callbacks.onMissionChange?.(state.mission);
   }
 
-  /** Переносит значения JSON в поля и обновляет списки и 2D-карту. */
   function renderConfig() {
     if (!state.mission) return;
-    document.querySelectorAll(".cfg-input, #editor-name").forEach(input => {
-      input.value = getPath(state.mission, input.dataset.path);
-    });
+    $$(".cfg-input").forEach(input => { input.value = getPath(state.mission, input.dataset.path); });
+    $("#editor-name").value = state.mission.name;
     renderLists();
+    renderSelected();
     drawMap();
   }
 
-  /** Отрисовывает редактируемые КТ и препятствия и назначает действия каждой строке. */
   function renderLists() {
-    const mission = state.mission;
-    $("#editor-wp-count").textContent = mission.waypoints.length;
-    $("#editor-obstacle-count").textContent = mission.obstacles.length;
-    const waypoints = $("#editor-waypoints");
-    waypoints.innerHTML = mission.waypoints.map((point, index) => `
-      <div class="editor-row ${state.selected?.kind === "waypoint" && state.selected.index === index ? "selected" : ""}" data-wp-row="${index}">
-        <div class="editor-row-head"><strong>${index + 1}. ${esc(point.label || `КТ ${index + 1}`)}</strong>
-          <button class="small" data-wp-action="up" data-index="${index}" title="Переместить выше">↑</button><button class="small" data-wp-action="down" data-index="${index}" title="Переместить ниже">↓</button>
-          <button class="small" data-wp-action="delete" data-index="${index}">Удалить</button></div>
-        <div class="editor-row-grid">
-          ${rowInput("Название", "label", point.label, index, "wp", "text")}
-          ${rowInput("X, м", "x", point.x, index, "wp")}${rowInput("Y, м", "y", point.y, index, "wp")}
-          ${rowInput("AGL, м", "agl", point.agl, index, "wp")}${rowInput("V, м/с", "speed", point.speed, index, "wp")}
-        </div></div>`).join("");
-    waypoints.querySelectorAll("[data-wp-field]").forEach(input => {
-      input.onchange = () => {
-        const index = Number(input.dataset.index);
-        mission.waypoints[index][input.dataset.wpField] = input.dataset.wpField === "label" ? input.value : Number(input.value);
-        markCustom();
-        renderLists();
-        schedulePreview();
-      };
-    });
-    waypoints.querySelectorAll("[data-wp-action]").forEach(button => {
-      button.onclick = () => waypointAction(button.dataset.wpAction, Number(button.dataset.index));
-    });
-    waypoints.querySelectorAll("[data-wp-row]").forEach(row => {
-      row.onclick = event => {
-        if (event.target.closest("button,input")) return;
-        selectObject("waypoint", Number(row.dataset.wpRow));
-      };
-    });
-
-    const obstacles = $("#editor-obstacles");
-    obstacles.innerHTML = mission.obstacles.map((obstacle, index) => `
-      <div class="editor-row ${state.selected?.kind === "obstacle" && state.selected.index === index ? "selected" : ""}" data-ob-row="${index}">
-        <div class="editor-row-head"><strong>#${index + 1} ${esc(obstacle.name)}</strong><button class="small" data-ob-delete="${index}">Удалить</button></div>
-        <div class="editor-row-grid">
-          ${rowInput("Название", "name", obstacle.name, index, "ob", "text")}
-          <label>Тип<select data-ob-field="kind" data-index="${index}">${["no_fly", "vertical", "horizontal", "bridge"].map(kind => `<option value="${kind}" ${kind === obstacle.kind ? "selected" : ""}>{kindLabel(kind)}</option>`).join("")}</select></label>
-          ${rowInput("X, м", "x", obstacle.x, index, "ob")}${rowInput("Y, м", "y", obstacle.y, index, "ob")}
-          ${rowInput("Радиус, м", "radius_m", obstacle.radius_m, index, "ob")}${rowInput("Высота, м", "height_m", obstacle.height_m, index, "ob")}
-          ${rowInput("Удлинение, %", "extra_pct", (obstacle.extra_path_fraction || 0) * 100, index, "ob")}
-          <label>Сторона<select data-ob-field="side" data-index="${index}">${["auto", "left", "right"].map(side => `<option value="${side}" ${side === obstacle.side ? "selected" : ""}>${side}</option>`).join("")}</select></label>
-        </div></div>`).join("");
-    obstacles.querySelectorAll("[data-ob-field]").forEach(input => {
-      input.onchange = () => {
-        const obstacle = mission.obstacles[Number(input.dataset.index)];
-        const field = input.dataset.obField;
-        if (field === "extra_pct") obstacle.extra_path_fraction = Number(input.value) / 100;
-        else obstacle[field] = ["name", "kind", "side"].includes(field) ? input.value : Number(input.value);
-        markCustom();
-        renderLists();
-        schedulePreview();
-      };
-    });
-    obstacles.querySelectorAll("[data-ob-delete]").forEach(button => {
+    if (!state.mission) return;
+    $("#editor-wp-count").textContent = state.mission.waypoints.length;
+    $("#editor-obstacle-count").textContent = state.mission.obstacles.length;
+    $("#editor-waypoints").innerHTML = state.mission.waypoints.map((point, index) => `
+      <div class="editor-list-row ${state.selected?.kind === "waypoint" && state.selected.index === index ? "selected" : ""}" data-wp-row="${index}">
+        <strong>${index + 1}. ${esc(point.label)}</strong><button data-wp-action="up" data-index="${index}" title="Выше">↑</button><button data-wp-action="down" data-index="${index}" title="Ниже">↓</button><button data-wp-action="delete" data-index="${index}" title="Удалить">×</button>
+      </div>`).join("");
+    $("#editor-obstacles").innerHTML = state.mission.obstacles.map((obstacle, index) => `
+      <div class="editor-list-row ${state.selected?.kind === "obstacle" && state.selected.index === index ? "selected" : ""}" data-ob-row="${index}"><strong>#${index + 1} ${esc(obstacle.name)} · ${kindLabel(obstacle.kind)}</strong><button data-ob-delete="${index}" title="Удалить">×</button></div>`).join("");
+    $$('[data-wp-row]').forEach(row => { row.onclick = event => { if (!event.target.closest("button")) selectObject("waypoint", Number(row.dataset.wpRow)); }; });
+    $$('[data-ob-row]').forEach(row => { row.onclick = event => { if (!event.target.closest("button")) selectObject("obstacle", Number(row.dataset.obRow)); }; });
+    $$('[data-wp-action]').forEach(button => { button.onclick = () => waypointAction(button.dataset.wpAction, Number(button.dataset.index)); });
+    $$('[data-ob-delete]').forEach(button => {
       button.onclick = () => {
-        mission.obstacles.splice(Number(button.dataset.obDelete), 1);
+        state.mission.obstacles.splice(Number(button.dataset.obDelete), 1);
         state.selected = null;
-        markCustom();
-        renderLists();
-        schedulePreview();
-      };
-    });
-    obstacles.querySelectorAll("[data-ob-row]").forEach(row => {
-      row.onclick = event => {
-        if (event.target.closest("button,input,select")) return;
-        selectObject("obstacle", Number(row.dataset.obRow));
+        markChanged();
       };
     });
   }
 
-  /** Создаёт поле отдельного свойства контрольной точки или препятствия. */
-  function rowInput(label, field, value, index, prefix, type = "number") {
-    return `<label>${label}<input type="${type}" step="any" data-${prefix}-field="${field}" data-index="${index}" value="${esc(value ?? "")}"></label>`;
+  function selectedInput(label, field, value, type = "number", full = false) {
+    return `<div class="selected-field ${full ? "full" : ""}"><label>${esc(label)}</label><input data-selected-field="${field}" type="${type}" step="any" value="${esc(value ?? "")}"></div>`;
   }
 
-  /** Возвращает русское название типа препятствия для интерфейса. */
+  function renderSelected() {
+    const container = $("#editor-selected");
+    if (!state.selected || !state.mission) {
+      container.innerHTML = '<span class="editor-help">Выберите точку или препятствие на карте либо в списке.</span>';
+      return;
+    }
+    const collection = state.selected.kind === "waypoint" ? state.mission.waypoints : state.mission.obstacles;
+    const object = collection[state.selected.index];
+    if (!object) { state.selected = null; renderSelected(); return; }
+    let fields;
+    if (state.selected.kind === "waypoint") {
+      fields = selectedInput("Название", "label", object.label, "text", true) + selectedInput("X, м", "x", object.x) + selectedInput("Y, м", "y", object.y) + selectedInput("AGL, м", "agl", object.agl) + selectedInput("Скорость, м/с", "speed", object.speed);
+    } else {
+      fields = selectedInput("Название", "name", object.name, "text", true) + `
+        <div class="selected-field full"><label>Тип</label><select data-selected-field="kind">${["no_fly", "vertical", "horizontal", "bridge"].map(kind => `<option value="${kind}" ${kind === object.kind ? "selected" : ""}>${kindLabel(kind)}</option>`).join("")}</select></div>`
+        + selectedInput("X, м", "x", object.x) + selectedInput("Y, м", "y", object.y)
+        + selectedInput("Радиус / радиус помех, м", "radius_m", object.radius_m)
+        + (object.kind === "bridge"
+          ? selectedInput("Высота нижнего пролёта AGL, м", "deck_agl_m", object.deck_agl_m) + selectedInput("Длина деки, м", "length_m", object.length_m ?? 340) + selectedInput("Ширина деки, м", "width_m", object.width_m ?? 70) + selectedInput("Поворот деки от оси X, °", "angle_deg", object.angle_deg ?? 0)
+          : selectedInput("Высота препятствия, м", "height_m", object.height_m))
+        + selectedInput("Требуемое удлинение, %", "extra_pct", (object.extra_path_fraction || 0) * 100)
+        + `<div class="selected-field"><label>Сторона обхода</label><select data-selected-field="side">${["auto", "left", "right"].map(side => `<option value="${side}" ${side === object.side ? "selected" : ""}>${{ auto: "Авто", left: "Слева", right: "Справа" }[side]}</option>`).join("")}</select></div>`;
+    }
+    container.innerHTML = `<div class="selected-grid">${fields}</div>`;
+    container.querySelectorAll("[data-selected-field]").forEach(input => {
+      input.onchange = () => {
+        const field = input.dataset.selectedField;
+        if (field === "extra_pct") object.extra_path_fraction = Number(input.value) / 100;
+        else object[field] = ["label", "name", "kind", "side"].includes(field) ? input.value : Number(input.value);
+        if (object.kind === "bridge") {
+          object.length_m ??= 340; object.width_m ??= 70; object.angle_deg ??= 0; object.deck_agl_m ??= 35;
+        }
+        markChanged();
+      };
+    });
+  }
+
   function kindLabel(kind) {
-    return { no_fly: "Запретная зона", vertical: "Сверху", horizontal: "Горизонтально", bridge: "Мост" }[kind];
+    return { no_fly: "Запретная зона", vertical: "Сверху", horizontal: "Горизонтально", bridge: "Мост" }[kind] || kind;
   }
 
-  /** Удаляет КТ либо меняет её порядок и запускает новый расчёт геометрии. */
   function waypointAction(action, index) {
     const points = state.mission.waypoints;
     if (action === "delete" && points.length > 2) points.splice(index, 1);
     if (action === "up" && index > 0) [points[index - 1], points[index]] = [points[index], points[index - 1]];
     if (action === "down" && index < points.length - 1) [points[index + 1], points[index]] = [points[index], points[index + 1]];
     state.selected = null;
-    markCustom();
-    renderLists();
-    schedulePreview();
+    markChanged();
   }
 
-  /** Помечает изменённое демо как пользовательскую миссию, отключая жёсткие узлы ТЗ. */
-  function markCustom() {
-    if (state.mission.scenario === "assignment") state.mission.scenario = "custom";
-  }
-
-  /** Откладывает проверку маршрута, объединяя серию быстрых изменений в один запрос. */
   function schedulePreview() {
+    const revision = ++state.previewRevision;
+    state.previewController?.abort();
     clearTimeout(state.previewTimer);
-    status("Пересчёт маршрута...");
+    state.previewStale = true;
+    status("Проверка маршрута…");
+    $("#editor-length").textContent = "Длина: проверка…";
+    $("#editor-time").textContent = "Оценка: —";
     drawMap();
-    state.previewTimer = setTimeout(refreshPreview, 300);
+    state.previewTimer = setTimeout(() => refreshPreview(revision), 300);
   }
 
-  /** Проверяет маршрут на сервере и игнорирует устаревшие ответы более ранних запросов. */
-  async function refreshPreview() {
-    const sequence = ++state.previewSequence;
+  async function refreshPreview(revision = ++state.previewRevision) {
+    state.previewController?.abort();
+    const controller = new AbortController();
+    state.previewController = controller;
     try {
-      const data = await api("/api/preview", { mission: state.mission });
-      if (sequence !== state.previewSequence) return;
+      const data = await api("/api/preview", { mission: state.mission }, controller.signal);
+      if (revision !== state.previewRevision) return false;
       state.preview = data.scene;
+      state.previewStale = false;
       updateSummary();
       drawMap();
       status("Маршрут проверен");
+      state.callbacks.onPreview?.(state.mission, data.scene);
+      return true;
     } catch (error) {
+      if (error.name === "AbortError" || revision !== state.previewRevision) return false;
+      state.previewStale = true;
       status(error.message, true);
+      drawMap();
+      state.callbacks.onError?.(error.message);
+      return false;
     }
   }
 
-  /** Показывает длину, оценку времени и фактическое удлинение каждого облёта. */
   function updateSummary() {
     if (!state.preview) return;
     $("#editor-length").textContent = `Длина: ${(state.preview.ideal_length_m / 1000).toFixed(3)} км`;
-    $("#editor-time").textContent = `Оценка времени: ${state.preview.estimated_duration_min.toFixed(1)} мин`;
-    const assignment = state.mission.scenario === "assignment";
+    $("#editor-time").textContent = `Оценка: ${state.preview.estimated_duration_min.toFixed(1)} мин`;
     $("#editor-compliance").innerHTML = state.preview.events.length
-      ? state.preview.events.map(event => `${event.number}. ${esc(event.name)}: ${event.actual_pct.toFixed(2)}%${assignment ? ` / требуется ${event.required_pct.toFixed(0)}%` : ""}`).join("<br>")
+      ? state.preview.events.map(event => `${event.number}. ${esc(event.name)}: геометрия ${event.actual_pct.toFixed(2)}% / требуется ${event.required_pct.toFixed(2)}%`).join("<br>")
       : "Препятствий на прямых участках не найдено.";
   }
 
-  /** Создаёт взаимные преобразования между пикселями Canvas и метрами карты. */
+  function resetView() {
+    if (!state.mission) return;
+    state.view.zoom = 1;
+    state.view.centerX = (state.mission.bounds.x_min + state.mission.bounds.x_max) / 2;
+    state.view.centerY = (state.mission.bounds.y_min + state.mission.bounds.y_max) / 2;
+    drawMap();
+  }
+
   function mapTransform() {
     const canvas = $("#editor-canvas");
     const bounds = state.mission.bounds;
-    const pad = 28;
-    const width = canvas.width - pad * 2;
-    const height = canvas.height - pad * 2;
+    const padding = 42;
+    const baseScale = Math.min((canvas.width - padding * 2) / (bounds.x_max - bounds.x_min), (canvas.height - padding * 2) / (bounds.y_max - bounds.y_min));
+    const scale = Math.max(0.0001, baseScale * state.view.zoom);
     return {
-      x: x => pad + (x - bounds.x_min) / (bounds.x_max - bounds.x_min) * width,
-      y: y => canvas.height - pad - (y - bounds.y_min) / (bounds.y_max - bounds.y_min) * height,
-      point: (px, py) => ({
-        x: bounds.x_min + (px - pad) / width * (bounds.x_max - bounds.x_min),
-        y: bounds.y_min + (canvas.height - pad - py) / height * (bounds.y_max - bounds.y_min),
-      }),
+      scale,
+      x: x => canvas.width / 2 + (x - state.view.centerX) * scale,
+      y: y => canvas.height / 2 - (y - state.view.centerY) * scale,
+      point: (px, py) => ({ x: state.view.centerX + (px - canvas.width / 2) / scale, y: state.view.centerY - (py - canvas.height / 2) / scale }),
     };
   }
 
-  /** Повторяет аналитическую формулу рельефа для быстрого 2D-предпросмотра без симуляции. */
-  function terrainHeight(x, y) {
-    const mission = state.mission;
-    const terrain = mission.terrain;
-    let height = terrain.base_height_m + terrain.relief_amplitude_m * Math.sin(x / 450) + terrain.detail_amplitude_m * Math.cos(y / 180) + (terrain.slope_m_per_m || 0) * x;
-    if (mission.scenario === "assignment") {
-      height += 16 * Math.exp(-Math.pow((x - 1200) / 120, 2) - Math.pow(y / 150, 2));
-      height += 20 * Math.exp(-Math.pow((x - 1800) / 130, 2) - Math.pow(y / 170, 2));
-      height += 13 * Math.exp(-Math.pow((x - 2400) / 110, 2) - Math.pow(y / 140, 2));
-      height -= 28 * Math.exp(-Math.pow((x - 4800) / 105, 2) - Math.pow(y / 850, 2));
-    } else {
-      for (const obstacle of mission.obstacles) {
-        if (obstacle.kind === "vertical") height += obstacle.height_m * .45 * Math.exp(-Math.pow((x - obstacle.x) / Math.max(obstacle.radius_m * 3, 60), 2) - Math.pow((y - obstacle.y) / Math.max(obstacle.radius_m * 3, 60), 2));
-        if (obstacle.kind === "bridge") height -= 28 * Math.exp(-Math.pow((x - obstacle.x) / 105, 2) - Math.pow((y - obstacle.y) / 850, 2));
-      }
+  function polygonPoints(cx, cy, length, width, angleDegrees) {
+    const angle = angleDegrees * Math.PI / 180;
+    const points = [];
+    for (const [along, across] of [[-length / 2, -width / 2], [length / 2, -width / 2], [length / 2, width / 2], [-length / 2, width / 2]]) {
+      points.push({ x: cx + along * Math.cos(angle) - across * Math.sin(angle), y: cy + along * Math.sin(angle) + across * Math.cos(angle) });
     }
-    return height;
+    return points;
   }
 
-  /** Рисует высотную заливку, сетку, маршрут, КТ, препятствия и текущее выделение. */
+  function drawPolygon(points, transform, fill, stroke) {
+    const ctx = $("#editor-canvas").getContext("2d");
+    ctx.beginPath();
+    points.forEach((point, index) => index ? ctx.lineTo(transform.x(point.x), transform.y(point.y)) : ctx.moveTo(transform.x(point.x), transform.y(point.y)));
+    ctx.closePath();
+    if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+    if (stroke) { ctx.strokeStyle = stroke; ctx.stroke(); }
+  }
+
   function drawMap() {
-    if (!state.mission) return;
+    if (!state.mission || !$("#editor-canvas")) return;
     const canvas = $("#editor-canvas");
     const ctx = canvas.getContext("2d");
     const transform = mapTransform();
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    const cellsX = 55, cellsY = 30;
-    const bounds = state.mission.bounds;
-    const heights = [];
-    let minHeight = Infinity, maxHeight = -Infinity;
-    for (let iy = 0; iy <= cellsY; iy++) {
-      for (let ix = 0; ix <= cellsX; ix++) {
-        const x = bounds.x_min + ix / cellsX * (bounds.x_max - bounds.x_min);
-        const y = bounds.y_min + iy / cellsY * (bounds.y_max - bounds.y_min);
-        const h = terrainHeight(x, y);
-        heights.push(h); minHeight = Math.min(minHeight, h); maxHeight = Math.max(maxHeight, h);
+    ctx.fillStyle = "#0c151e"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const terrain = state.preview?.terrain;
+    if (terrain) {
+      let minimum = Infinity, maximum = -Infinity;
+      for (const height of terrain.z) { minimum = Math.min(minimum, height); maximum = Math.max(maximum, height); }
+      for (let iy = 0; iy < terrain.ny - 1; iy++) {
+        for (let ix = 0; ix < terrain.nx - 1; ix++) {
+          const height = terrain.z[iy * terrain.nx + ix];
+          const ratio = (height - minimum) / Math.max(maximum - minimum, 1);
+          const x0 = transform.x(terrain.x[ix]), x1 = transform.x(terrain.x[ix + 1]);
+          const y0 = transform.y(terrain.y[iy]), y1 = transform.y(terrain.y[iy + 1]);
+          ctx.fillStyle = `rgb(${Math.round(21 + ratio * 45)},${Math.round(52 + ratio * 45)},${Math.round(43 + ratio * 25)})`;
+          ctx.fillRect(x0, y1, x1 - x0 + 1, y0 - y1 + 1);
+        }
       }
     }
-    for (let iy = 0; iy < cellsY; iy++) {
-      for (let ix = 0; ix < cellsX; ix++) {
-        const h = heights[iy * (cellsX + 1) + ix];
-        const t = (h - minHeight) / Math.max(maxHeight - minHeight, 1);
-        ctx.fillStyle = `rgb(${Math.round(24 + t * 65)},${Math.round(65 + t * 45)},${Math.round(49 + t * 25)})`;
-        const x0 = transform.x(bounds.x_min + ix / cellsX * (bounds.x_max - bounds.x_min));
-        const x1 = transform.x(bounds.x_min + (ix + 1) / cellsX * (bounds.x_max - bounds.x_min));
-        const y0 = transform.y(bounds.y_min + iy / cellsY * (bounds.y_max - bounds.y_min));
-        const y1 = transform.y(bounds.y_min + (iy + 1) / cellsY * (bounds.y_max - bounds.y_min));
-        ctx.fillRect(x0, y1, x1 - x0 + 1, y0 - y1 + 1);
-      }
+    ctx.strokeStyle = "#94a3b822"; ctx.fillStyle = "#94a3b8"; ctx.lineWidth = 1; ctx.font = "10px monospace"; ctx.textAlign = "left";
+    for (let index = 0; index <= 8; index++) {
+      const px = canvas.width * index / 8;
+      const world = transform.point(px, 0);
+      ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, canvas.height); ctx.stroke();
+      if (index < 8) ctx.fillText(`${world.x.toFixed(0)} м`, px + 4, canvas.height - 7);
     }
-    ctx.strokeStyle = "#94a3b822"; ctx.lineWidth = 1;
-    for (let i = 0; i <= 10; i++) {
-      const x = 28 + i / 10 * (canvas.width - 56);
-      ctx.beginPath(); ctx.moveTo(x, 28); ctx.lineTo(x, canvas.height - 28); ctx.stroke();
+    for (let index = 0; index <= 6; index++) {
+      const py = canvas.height * index / 6;
+      const world = transform.point(0, py);
+      ctx.beginPath(); ctx.moveTo(0, py); ctx.lineTo(canvas.width, py); ctx.stroke();
+      if (index > 0) ctx.fillText(`Y ${world.y.toFixed(0)}`, 5, py - 5);
     }
-    for (let i = 0; i <= 6; i++) {
-      const y = 28 + i / 6 * (canvas.height - 56);
-      ctx.beginPath(); ctx.moveTo(28, y); ctx.lineTo(canvas.width - 28, y); ctx.stroke();
+    for (const obstacle of state.mission.obstacles.filter(item => item.kind === "bridge")) {
+      drawPolygon(polygonPoints(obstacle.x, obstacle.y, 280, 840, obstacle.angle_deg || 0), transform, "#0284c733", "#38bdf855");
     }
-    if (state.preview?.route) {
-      ctx.strokeStyle = "#e0f2fe"; ctx.lineWidth = 4; ctx.globalAlpha = .8;
-      ctx.beginPath();
+    if (state.preview?.route && !state.previewStale) {
+      ctx.strokeStyle = "#e0f2fe"; ctx.lineWidth = 4; ctx.globalAlpha = .65; ctx.beginPath();
       state.preview.route.forEach((point, index) => index ? ctx.lineTo(transform.x(point.x), transform.y(point.y)) : ctx.moveTo(transform.x(point.x), transform.y(point.y)));
       ctx.stroke();
-      ctx.strokeStyle = "#0284c7"; ctx.lineWidth = 2; ctx.globalAlpha = 1; ctx.stroke();
+      ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 2; ctx.globalAlpha = 1; ctx.stroke();
     }
     for (const [index, obstacle] of state.mission.obstacles.entries()) {
       const x = transform.x(obstacle.x), y = transform.y(obstacle.y);
-      const rx = Math.abs(transform.x(obstacle.x + obstacle.radius_m) - x);
-      const ry = Math.abs(transform.y(obstacle.y + obstacle.radius_m) - y);
       const colors = { no_fly: "#ef4444", vertical: "#f59e0b", horizontal: "#38bdf8", bridge: "#c084fc" };
-      ctx.strokeStyle = colors[obstacle.kind]; ctx.fillStyle = colors[obstacle.kind] + "44"; ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.ellipse(x, y, Math.max(4, rx), Math.max(4, ry), 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-      ctx.fillStyle = "#fff"; ctx.font = "bold 12px Segoe UI"; ctx.textAlign = "center"; ctx.fillText(String(index + 1), x, y + 4);
-      if (state.selected?.kind === "obstacle" && state.selected.index === index) {
-        ctx.strokeStyle = "#fff"; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, y, Math.max(rx, ry) + 6, 0, Math.PI * 2); ctx.stroke();
+      ctx.lineWidth = state.selected?.kind === "obstacle" && state.selected.index === index ? 3 : 2;
+      if (obstacle.kind === "bridge") {
+        drawPolygon(polygonPoints(obstacle.x, obstacle.y, obstacle.length_m ?? 340, obstacle.width_m ?? 70, obstacle.angle_deg || 0), transform, "#c084fc33", colors.bridge);
+      } else {
+        ctx.strokeStyle = colors[obstacle.kind]; ctx.fillStyle = colors[obstacle.kind] + "33"; ctx.beginPath();
+        ctx.arc(x, y, Math.max(5, obstacle.radius_m * transform.scale), 0, Math.PI * 2); ctx.fill(); ctx.stroke();
       }
+      ctx.fillStyle = "white"; ctx.font = "bold 11px Segoe UI"; ctx.textAlign = "center"; ctx.fillText(String(index + 1), x, y + 4);
     }
     state.mission.waypoints.forEach((point, index) => {
       const x = transform.x(point.x), y = transform.y(point.y);
-      ctx.fillStyle = index === 0 ? "#22c55e" : index === state.mission.waypoints.length - 1 ? "#eab308" : "#86efac";
-      ctx.strokeStyle = state.selected?.kind === "waypoint" && state.selected.index === index ? "#fff" : "#052e16";
+      ctx.fillStyle = index === 0 ? "#34d399" : index === state.mission.waypoints.length - 1 ? "#fbbf24" : "#86efac";
+      ctx.strokeStyle = state.selected?.kind === "waypoint" && state.selected.index === index ? "white" : "#052e16";
       ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, y, 8, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
       ctx.fillStyle = "#052e16"; ctx.font = "bold 10px Segoe UI"; ctx.textAlign = "center"; ctx.fillText(String(index + 1), x, y + 3.5);
     });
-    ctx.fillStyle = "#e2e8f0"; ctx.font = "12px monospace"; ctx.textAlign = "left";
-    ctx.fillText(`X ${bounds.x_min.toFixed(0)}…${bounds.x_max.toFixed(0)} м · Y ${bounds.y_min.toFixed(0)}…${bounds.y_max.toFixed(0)} м`, 34, 20);
+    ctx.textAlign = "left"; ctx.fillStyle = "#e7edf3"; ctx.font = "11px monospace";
+    ctx.fillText(`Масштаб ${state.view.zoom.toFixed(1)}×`, 10, 18);
   }
 
-  /** Переводит координаты указателя в пиксели внутреннего буфера Canvas. */
   function canvasPosition(event) {
-    const canvas = $("#editor-canvas");
-    const rect = canvas.getBoundingClientRect();
+    const canvas = $("#editor-canvas"), rect = canvas.getBoundingClientRect();
     return { x: (event.clientX - rect.left) * canvas.width / rect.width, y: (event.clientY - rect.top) * canvas.height / rect.height };
   }
 
-  /** Выделяет КТ или препятствие и синхронно обновляет список и карту. */
   function selectObject(kind, index) {
     state.selected = { kind, index };
-    renderLists();
+    renderLists(); renderSelected(); drawMap();
+  }
+
+  function nearestWaypointSegment(world) {
+    const transform = mapTransform();
+    let best = { index: state.mission.waypoints.length - 1, distance: Infinity };
+    for (let index = 0; index < state.mission.waypoints.length - 1; index++) {
+      const a = state.mission.waypoints[index], b = state.mission.waypoints[index + 1];
+      const ax = transform.x(a.x), ay = transform.y(a.y), bx = transform.x(b.x), by = transform.y(b.y);
+      const px = transform.x(world.x), py = transform.y(world.y);
+      const length = (bx - ax) ** 2 + (by - ay) ** 2;
+      const ratio = length ? Math.max(0, Math.min(1, ((px - ax) * (bx - ax) + (py - ay) * (by - ay)) / length)) : 0;
+      const distance = Math.hypot(px - (ax + ratio * (bx - ax)), py - (ay + ratio * (by - ay)));
+      if (distance < best.distance) best = { index: index + 1, distance };
+    }
+    return best.index;
+  }
+
+  function zoomAt(factor, pixel) {
+    const transform = mapTransform();
+    const before = transform.point(pixel.x, pixel.y);
+    state.view.zoom = Math.max(0.5, Math.min(20, state.view.zoom * factor));
+    const after = mapTransform().point(pixel.x, pixel.y);
+    state.view.centerX += before.x - after.x;
+    state.view.centerY += before.y - after.y;
     drawMap();
   }
 
-  /** Добавляет создание, выбор и перетаскивание объектов мышью или пером. */
   function bindCanvas() {
     const canvas = $("#editor-canvas");
     canvas.addEventListener("pointerdown", event => {
-      const pixel = canvasPosition(event);
-      const world = mapTransform().point(pixel.x, pixel.y);
+      const pixel = canvasPosition(event), world = mapTransform().point(pixel.x, pixel.y);
+      canvas.setPointerCapture(event.pointerId);
       if (state.tool === "waypoint") {
-        const index = state.mission.waypoints.length;
-        state.mission.waypoints.push({ x: world.x, y: world.y, agl: state.mission.settings.cruise_agl_m, speed: state.mission.settings.cruise_speed_m_s, label: `КТ ${index + 1}` });
-        markCustom(); selectObject("waypoint", index); schedulePreview(); return;
+        const index = nearestWaypointSegment(world);
+        state.mission.waypoints.splice(index, 0, { x: world.x, y: world.y, agl: state.mission.settings.cruise_agl_m, speed: state.mission.settings.cruise_speed_m_s, label: `КТ ${index + 1}` });
+        state.selected = { kind: "waypoint", index };
+        markChanged();
+        return;
       }
       if (["no_fly", "vertical", "horizontal", "bridge"].includes(state.tool)) {
         const index = state.mission.obstacles.length;
         state.mission.obstacles.push({
           name: `${kindLabel(state.tool)} ${index + 1}`, kind: state.tool, x: world.x, y: world.y,
-          radius_m: state.tool === "no_fly" ? 65 : 35, height_m: state.tool === "bridge" ? 35 : 40,
-          deck_agl_m: 35, extra_path_fraction: state.tool === "no_fly" ? .2 : .05, side: "auto",
+          radius_m: state.tool === "no_fly" ? 65 : 35,
+          height_m: { no_fly: 130, vertical: 70, horizontal: 110, bridge: 45 }[state.tool],
+          deck_agl_m: 45, length_m: 340, width_m: 70, angle_deg: 90,
+          extra_path_fraction: state.tool === "no_fly" ? .2 : .05, side: "auto",
         });
-        markCustom(); selectObject("obstacle", index); schedulePreview(); return;
+        state.selected = { kind: "obstacle", index };
+        markChanged();
+        return;
       }
       const transform = mapTransform();
       let hit = null;
@@ -546,73 +460,99 @@
         if (Math.hypot(transform.x(point.x) - pixel.x, transform.y(point.y) - pixel.y) < 15) hit = { kind: "waypoint", index };
       });
       if (!hit) state.mission.obstacles.forEach((obstacle, index) => {
-        if (Math.hypot(transform.x(obstacle.x) - pixel.x, transform.y(obstacle.y) - pixel.y) < 20) hit = { kind: "obstacle", index };
+        const radius = obstacle.kind === "bridge" ? Math.max(20, obstacle.width_m * transform.scale / 2) : Math.max(15, obstacle.radius_m * transform.scale);
+        if (Math.hypot(transform.x(obstacle.x) - pixel.x, transform.y(obstacle.y) - pixel.y) < radius) hit = { kind: "obstacle", index };
       });
       if (hit) {
         state.dragging = hit;
-        canvas.setPointerCapture(event.pointerId);
         selectObject(hit.kind, hit.index);
       } else {
-        state.selected = null; renderLists(); drawMap();
+        state.selected = null;
+        state.panning = { pixel, centerX: state.view.centerX, centerY: state.view.centerY };
+        renderLists(); renderSelected(); drawMap();
       }
     });
     canvas.addEventListener("pointermove", event => {
-      if (!state.dragging) return;
-      const pixel = canvasPosition(event);
-      const world = mapTransform().point(pixel.x, pixel.y);
-      const collection = state.dragging.kind === "waypoint" ? state.mission.waypoints : state.mission.obstacles;
-      collection[state.dragging.index].x = world.x;
-      collection[state.dragging.index].y = world.y;
-      markCustom(); drawMap(); schedulePreview();
+      const pixel = canvasPosition(event), world = mapTransform().point(pixel.x, pixel.y);
+      $("#editor-coordinates").textContent = `X ${world.x.toFixed(1)} м · Y ${world.y.toFixed(1)} м`;
+      if (state.dragging) {
+        const collection = state.dragging.kind === "waypoint" ? state.mission.waypoints : state.mission.obstacles;
+        collection[state.dragging.index].x = world.x;
+        collection[state.dragging.index].y = world.y;
+        if (state.mission.scenario === "assignment") state.mission.scenario = "custom";
+        state.preview = null;
+        state.callbacks.onMissionChange?.(state.mission);
+        schedulePreview();
+      } else if (state.panning) {
+        const transform = mapTransform();
+        state.view.centerX = state.panning.centerX - (pixel.x - state.panning.pixel.x) / transform.scale;
+        state.view.centerY = state.panning.centerY + (pixel.y - state.panning.pixel.y) / transform.scale;
+        drawMap();
+      }
     });
-    canvas.addEventListener("pointerup", () => {
-      if (!state.dragging) return;
-      state.dragging = null; renderLists(); schedulePreview();
-    });
+    const finishPointer = () => {
+      if (state.dragging) markChanged();
+      state.dragging = null;
+      state.panning = null;
+    };
+    canvas.addEventListener("pointerup", finishPointer);
+    canvas.addEventListener("pointercancel", finishPointer);
+    canvas.addEventListener("wheel", event => {
+      event.preventDefault();
+      zoomAt(event.deltaY < 0 ? 1.2 : 1 / 1.2, canvasPosition(event));
+    }, { passive: false });
   }
 
-  /** Проверяет маршрут, сохраняет JSON на сервере и обновляет список сохранений. */
+  function bindEvents() {
+    $$("[data-tool]").forEach(button => {
+      button.onclick = () => {
+        state.tool = button.dataset.tool;
+        $$("[data-tool]").forEach(item => item.classList.toggle("active", item === button));
+        $("#editor-canvas").style.cursor = state.tool === "select" ? "grab" : "crosshair";
+      };
+    });
+    $$(".cfg-input").forEach(input => {
+      input.addEventListener("change", () => {
+        setPath(state.mission, input.dataset.path, Number(input.value));
+        markChanged();
+      });
+    });
+    $("#editor-name").addEventListener("change", () => { state.mission.name = $("#editor-name").value; markChanged(false); });
+    $("#editor-demo").onclick = () => { setMission(clone(state.defaultMission)); state.callbacks.onMissionChange?.(state.mission); };
+    $("#editor-new").onclick = newMission;
+    $("#editor-import").onclick = importDialog;
+    $("#editor-file").onchange = importMission;
+    $("#editor-export").onclick = exportMission;
+    $("#editor-save").onclick = saveMission;
+    $("#editor-fit").onclick = resetView;
+    $("#editor-zoom-in").onclick = () => zoomAt(1.25, { x: $("#editor-canvas").width / 2, y: $("#editor-canvas").height / 2 });
+    $("#editor-zoom-out").onclick = () => zoomAt(.8, { x: $("#editor-canvas").width / 2, y: $("#editor-canvas").height / 2 });
+    bindCanvas();
+    const resize = () => {
+      const canvas = $("#editor-canvas"), rect = canvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      canvas.width = Math.round(rect.width);
+      canvas.height = Math.round(rect.height);
+      drawMap();
+    };
+    state.resizeObserver = new ResizeObserver(resize);
+    state.resizeObserver.observe($("#editor-canvas"));
+    resize();
+  }
+
   async function saveMission() {
-    await refreshPreview();
-    const result = await api("/api/missions/save", { mission: state.mission });
-    status(`Сохранено: ${result.filename}`);
-    const data = await api("/api/missions", null, "GET");
-    renderSaved(data.missions);
-    $("#editor-saved").value = result.filename;
-  }
-
-  /** Сохраняет карту, запускает полный предрасчёт и открывает готовую запись в 3D. */
-  async function saveAndApply() {
+    status("Проверка перед сохранением…");
+    const valid = await refreshPreview();
+    if (!valid) { status("Исправьте ошибки перед сохранением", true); return; }
     try {
-      await saveMission();
-      status("Полный расчёт симуляции перед 3D...");
-      await api("/api/mission", { mission: state.mission });
-      location.reload();
-    } catch (error) {
-      status(error.message, true);
-    }
+      const result = await api("/api/missions/save", { mission: state.mission });
+      status(`Сохранено: ${result.filename}`);
+      await state.callbacks.onSaved?.(result);
+    } catch (error) { status(error.message, true); state.callbacks.onError?.(error.message); }
   }
 
-  /** Заполняет выпадающий список доступных JSON-миссий. */
-  function renderSaved(missions) {
-    $("#editor-saved").innerHTML = '<option value="">Сохранённые миссии...</option>' + missions.map(item => `<option value="${esc(item.filename)}">${esc(item.name)}</option>`).join("");
-  }
-
-  /** Загружает выбранную карту, ждёт полный расчёт и перезагружает станцию. */
-  async function loadSaved() {
-    const filename = $("#editor-saved").value;
-    if (!filename) return;
-    try {
-      status("Загрузка карты и полный расчёт симуляции...");
-      await api("/api/missions/load", { filename });
-      location.reload();
-    } catch (error) {
-      status(error.message, true);
-    }
-  }
-
-  /** Скачивает редактируемую миссию как переносимый JSON-файл. */
   function exportMission() {
+    if (!state.mission) return;
     const blob = new Blob([JSON.stringify(state.mission, null, 2)], { type: "application/json;charset=utf-8" });
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
@@ -621,20 +561,34 @@
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   }
 
-  /** Читает локальный JSON, проверяет его предпросмотром и показывает ошибки импорта. */
+  function importDialog() { $("#editor-file").click(); }
+
   async function importMission(event) {
     const file = event.target.files[0];
     if (!file) return;
     try {
       const data = JSON.parse(await file.text());
       setMission(data);
-      await refreshPreview();
+      state.callbacks.onMissionChange?.(state.mission);
+      if (!await refreshPreview()) throw new Error("Импортированная миссия не прошла проверку");
     } catch (error) {
       status(`Импорт: ${error.message}`, true);
+      state.callbacks.onError?.(error.message);
     }
     event.target.value = "";
   }
 
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
-  else init();
+  window.MissionEditor = {
+    init(options) {
+      state.root = options.root;
+      state.defaultMission = clone(options.defaultMission);
+      state.callbacks = options;
+      buildUI();
+      bindEvents();
+    },
+    setMission,
+    newMission,
+    importDialog,
+    getMission: () => clone(state.mission),
+  };
 })();

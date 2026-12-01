@@ -14,6 +14,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.patches import Circle, Rectangle
+from matplotlib.transforms import Affine2D
 
 from sensors import angle_error_deg
 
@@ -83,10 +84,16 @@ def plot_results(mission, logs: list[dict], statistics: dict, output_path: Path)
             map_axis.add_patch(Circle((obstacle.x, obstacle.y), obstacle.radius_m, color="red", alpha=0.3))
             map_axis.add_patch(Circle((obstacle.x, obstacle.y), obstacle.radius_m, fill=False, edgecolor="red", linewidth=2.0))
         elif obstacle.kind == "bridge":
-            map_axis.add_patch(Rectangle(
-                (obstacle.x - 35.0, obstacle.y - 140.0), 70.0, 280.0,
+            deck = Rectangle(
+                (-obstacle.length_m / 2.0, -obstacle.width_m / 2.0),
+                obstacle.length_m, obstacle.width_m,
                 facecolor="dimgray", edgecolor="white", alpha=0.75,
-            ))
+            )
+            deck.set_transform(
+                Affine2D().rotate_deg(obstacle.angle_deg).translate(obstacle.x, obstacle.y)
+                + map_axis.transData
+            )
+            map_axis.add_patch(deck)
         else:
             marker = "^" if obstacle.kind == "vertical" else "s"
             map_axis.scatter(obstacle.x, obstacle.y, marker=marker, s=70, c="black", zorder=6)
@@ -193,9 +200,13 @@ def plot_results(mission, logs: list[dict], statistics: dict, output_path: Path)
     bridge_text = (
         f"Запас высоты под мостом: {statistics['bridge_deck_clearance_m']:.2f} м"
         if statistics["bridge_deck_clearance_m"] is not None
-        else "Мост на маршруте отсутствует"
+        else "Пролёт под мостом не зафиксирован"
     )
     result_text = statistics["completion_reason"]
+    barometer_text = (
+        f"СКО ошибки BMP390: {statistics['barometer_error_rms_m']:.2f} м"
+        if features["barometer"] else "BMP390 отключён; СКО не рассчитывается"
+    )
     left_text = "\n".join([
         f"ИТОГИ МИССИИ: {result_text}",
         f"Время полёта: {statistics['flight_time_s'] / 60.0:.2f} мин",
@@ -204,7 +215,7 @@ def plot_results(mission, logs: list[dict], statistics: dict, output_path: Path)
         f"Средняя / максимальная скорость: {statistics['mean_ground_speed_m_s']:.2f} / {statistics['max_ground_speed_m_s']:.2f} м/с",
         f"СКО / максимум отклонения от маршрута: {statistics['route_error_rms_m']:.2f} / {statistics['route_error_max_m']:.2f} м",
         f"СКО / максимум ошибки навигации: {statistics['navigation_error_rms_m']:.2f} / {statistics['navigation_error_max_m']:.2f} м",
-        f"СКО ошибки BMP390: {statistics['barometer_error_rms_m']:.2f} м",
+        barometer_text,
         f"СКО ошибки курса: {statistics['heading_error_rms_deg']:.2f}°",
         f"Минимальная высота на маршруте: {statistics['minimum_en_route_agl_m']:.2f} м",
         fixes_text,
