@@ -78,12 +78,15 @@ class BMP390Barometer:
 
 @dataclass(frozen=True)
 class MagnetometerReading:
-    """Вектор поля в осях корпуса, курс, признак валидности и модуль поля."""
+    """Вектор поля в осях корпуса, курс, признак валидности, модуль, наклонение и СКО."""
 
     field_body_ut: np.ndarray
     heading_deg: float
     valid: bool
     field_magnitude_ut: float
+    horizontal_magnitude_ut: float = 0.0
+    dip_angle_deg: float = 0.0
+    adaptive_sigma_deg: float = 2.5
 
 
 class IST8310Magnetometer:
@@ -100,7 +103,10 @@ class IST8310Magnetometer:
         self.reference_temperature_c = 25.0
         self.hard_iron_bias_ut = np.array([0.35, -0.25, 0.2])
         self.earth_field_enu_ut = np.array([0.0, 20.0, -45.0])
-        self.valid_field_tolerance_ut = 12.0
+        self.valid_field_tolerance_ut = 3.5
+        self.valid_horizontal_tolerance_ut = 2.5
+        self.valid_dip_tolerance_deg = 3.5
+        self.base_heading_sigma_deg = 2.5
 
     @property
     def period_s(self) -> float:
@@ -115,8 +121,9 @@ class IST8310Magnetometer:
     ) -> MagnetometerReading:
         """Измеряет поле с учётом курса, помех моста, температуры и квантования.
 
-        Признак ``valid`` сравнивает модуль измеренного поля с ожидаемым земным.
-        Он позволяет не передавать EKF курс в зоне сильной магнитной аномалии.
+        Признак ``valid`` проверяет отклонения 3D-модуля, горизонтальной составляющей
+        и угла магнитного наклонения (dip angle), а также плавно увеличивает СКО при
+        приближении к порогу аномалии.
         """
         heading = np.deg2rad(true_heading_deg)
         field_enu = self.earth_field_enu_ut + disturbance_enu_ut
@@ -137,10 +144,36 @@ class IST8310Magnetometer:
         )
         measured = np.round(measured / self.quantization_ut) * self.quantization_ut
         magnitude = float(np.linalg.norm(measured))
+        horizontal_mag = hypot(float(measured[0]), float(measured[1]))
+        dip_deg = degrees(atan2(float(measured[2]), max(horizontal_mag, 1e-6)))
+
         expected_magnitude = float(np.linalg.norm(self.earth_field_enu_ut))
-        valid = abs(magnitude - expected_magnitude) <= self.valid_field_tolerance_ut
+        expected_horizontal = float(np.hypot(self.earth_field_enu_ut[0], self.earth_field_enu_ut[1]))
+        expected_dip_deg = degrees(atan2(-self.earth_field_enu_ut[2], max(expected_horizontal, 1e-6)))
+
+        mag_ratio = abs(magnitude - expected_magnitude) / self.valid_field_tolerance_ut
+        horiz_ratio = abs(horizontal_mag - expected_horizontal) / self.valid_horizontal_tolerance_ut
+        dip_ratio = abs(dip_deg - expected_dip_deg) / self.valid_dip_tolerance_deg
+        disturbance_score = max(mag_ratio, horiz_ratio, dip_ratio)
+
+        valid = disturbance_score <= 1.0
+        if disturbance_score <= 0.35:
+            adaptive_sigma = self.base_heading_sigma_deg
+        else:
+            adaptive_sigma = self.base_heading_sigma_deg * (
+                1.0 + 4.0 * max(0.0, disturbance_score - 0.35) ** 2
+            )
+
         heading_deg = degrees(atan2(-measured[1], measured[0])) % 360.0
-        return MagnetometerReading(measured, heading_deg, valid, magnitude)
+        return MagnetometerReading(
+            measured,
+            heading_deg,
+            valid,
+            magnitude,
+            horizontal_mag,
+            dip_deg,
+            adaptive_sigma,
+        )
 
 
 def angle_error_deg(estimated_deg: float, true_deg: float) -> float:

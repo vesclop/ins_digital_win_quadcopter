@@ -242,6 +242,60 @@
       scene.add(marker);
     }
 
+    const emergencyGroup = new THREE.Group();
+    emergencyGroup.visible = false;
+    scene.add(emergencyGroup);
+    const emergencyData = sceneData.emergency_landing || null;
+    $("#leg-emergency")?.classList.toggle("hidden", !emergencyData);
+    if (emergencyData && emergencyData.spot) {
+      const spot = emergencyData.spot;
+      const spotPos = enuToThree(spot.x, spot.y, spot.z);
+      const padRing = new THREE.Mesh(
+        new THREE.RingGeometry(7.5, 10.5, 40),
+        new THREE.MeshBasicMaterial({ color: 0x34d399, side: THREE.DoubleSide }),
+      );
+      padRing.rotation.x = -Math.PI / 2;
+      padRing.position.set(spotPos.x, spotPos.y + 0.65, spotPos.z);
+      emergencyGroup.add(padRing);
+
+      const padFill = new THREE.Mesh(
+        new THREE.CircleGeometry(7.5, 36),
+        new THREE.MeshBasicMaterial({ color: 0x10b981, transparent: true, opacity: 0.28, side: THREE.DoubleSide }),
+      );
+      padFill.rotation.x = -Math.PI / 2;
+      padFill.position.set(spotPos.x, spotPos.y + 0.5, spotPos.z);
+      emergencyGroup.add(padFill);
+
+      const hMaterial = new THREE.MeshBasicMaterial({ color: 0xecfdf5 });
+      for (const [w, h, d, dx] of [
+        [1.5, 0.3, 8.5, -2.4],
+        [1.5, 0.3, 8.5, 2.4],
+        [4.8, 0.3, 1.5, 0],
+      ]) {
+        const bar = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), hMaterial);
+        bar.position.set(spotPos.x + dx, spotPos.y + 0.85, spotPos.z);
+        emergencyGroup.add(bar);
+      }
+
+      const beacon = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.45, 0.45, 24, 12),
+        new THREE.MeshBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.35 }),
+      );
+      beacon.position.set(spotPos.x, spotPos.y + 12.5, spotPos.z);
+      emergencyGroup.add(beacon);
+
+      if (emergencyData.path?.length >= 2) {
+        const emPoints = emergencyData.path.map(point => enuToThree(point.x, point.y, point.z));
+        const emGeom = new THREE.BufferGeometry().setFromPoints(emPoints);
+        const emLine = new THREE.Line(
+          emGeom,
+          new THREE.LineDashedMaterial({ color: 0xfacc15, dashSize: 10, gapSize: 6 }),
+        );
+        emLine.computeLineDistances();
+        emergencyGroup.add(emLine);
+      }
+    }
+
     const MAX_TRAIL = 20000;
     function createDynamicTrail(color) {
       const array = new Float32Array(MAX_TRAIL * 3);
@@ -533,6 +587,11 @@
       else if (packet.sensors.mag.accepted) { magBadge.className = "pill pill-ok"; magBadge.textContent = "Компас принят"; }
       else { magBadge.className = "pill pill-err"; magBadge.textContent = "Компас отбракован"; }
       $("#hud-water-badge").classList.toggle("hidden", !packet.env.over_water);
+      if (emergencyData) {
+        emergencyGroup.visible = Boolean(
+          packet.failsafe_active || packet.t >= (emergencyData.started_s ?? Infinity) - 0.1
+        );
+      }
       updateTimeline(packet);
       $("#sum-time").textContent = `${(packet.t / 60).toFixed(2)} мин`;
       $("#sum-distance").textContent = `${packet.mission_stats.distance_m.toFixed(0)} м`;
@@ -710,17 +769,43 @@
         appendEvents([{ t: lastPkt?.t || 0, level: "err", text: `Переход: ${error.message}` }]);
       }
     }
-    $("#sel-jump").onchange = event => jumpToObstacle(event.target.value);
-    $("#btn-play").disabled = false;
-    $("#btn-play").onclick = async () => {
+    const SPEED_STEPS = [1, 2, 5, 10, 25];
+    async function togglePlay() {
       if (seekInFlight) return;
       if (lastPkt?.completed) { queuedSeekTime = 0; await runSeekQueue(); }
       playing = !playing;
       $("#btn-play").textContent = playing ? "Пауза" : "Старт";
-    };
+    }
+    function stepSpeed(delta) {
+      let idx = SPEED_STEPS.indexOf(speedMult);
+      if (idx === -1) idx = SPEED_STEPS.findIndex(v => v >= speedMult);
+      if (idx === -1) idx = SPEED_STEPS.length - 1;
+      const nextIdx = Math.max(0, Math.min(SPEED_STEPS.length - 1, idx + delta));
+      speedMult = SPEED_STEPS[nextIdx];
+      $("#sel-speed").value = String(speedMult);
+    }
+
+    $("#sel-jump").onchange = event => jumpToObstacle(event.target.value);
+    $("#btn-play").disabled = false;
+    $("#btn-play").onclick = togglePlay;
     window.addEventListener("keydown", event => {
-      if (!active || ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
-      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      if (!active || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
+      if (event.code === "Space") {
+        event.preventDefault();
+        if (document.activeElement?.tagName === "BUTTON") document.activeElement.blur();
+        togglePlay();
+      } else if (
+        event.key === "+" || event.key === "=" || event.code === "Equal" || event.code === "NumpadAdd"
+      ) {
+        event.preventDefault();
+        stepSpeed(1);
+      } else if (
+        event.key === "-" || event.key === "_" || event.code === "Minus" || event.code === "NumpadSubtract"
+      ) {
+        event.preventDefault();
+        stepSpeed(-1);
+      } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
         event.preventDefault(); pause(); queueSeek(lastPkt.t + (event.key === "ArrowRight" ? 1 : -1));
       }
     }, { signal });

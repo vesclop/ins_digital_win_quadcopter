@@ -6,6 +6,7 @@
 здесь отсутствует: коррекции поступают только от моделей разрешённых датчиков.
 """
 
+from collections import deque
 from dataclasses import dataclass
 from math import atan2, cos, sin
 
@@ -180,8 +181,18 @@ class ErrorStateINS:
         covariance[6:9, 6:9] = np.diag(np.deg2rad([1.0, 1.0, 3.0]) ** 2)
         covariance[9:12, 9:12] = np.eye(3) * np.deg2rad(0.1) ** 2
         covariance[12:15, 12:15] = np.eye(3) * 0.15**2
+        self._time_s: float = 0.0
+        self._imu_dv_cumulative = np.zeros(3)
+        self._imu_dv_history: deque[tuple[float, np.ndarray]] = deque(maxlen=80)
+        self._imu_dv_history.append((0.0, np.zeros(3)))
 
-    def predict(self, gyro_measurement: np.ndarray, accel_measurement: np.ndarray, dt: float) -> None:
+    def predict(
+        self,
+        gyro_measurement: np.ndarray,
+        accel_measurement: np.ndarray,
+        dt: float,
+        time_s: float | None = None,
+    ) -> None:
         """Интегрирует измерения IMU и распространяет ковариацию на шаг ``dt``.
 
         Из измерений вычитаются текущие оценки смещений. Одновременно с позицией,
@@ -200,6 +211,10 @@ class ErrorStateINS:
             state.attitude,
             quaternion_from_rotation_vector(omega * dt),
         ))
+
+        self._time_s = self._time_s + dt if time_s is None else float(time_s)
+        self._imu_dv_cumulative = self._imu_dv_cumulative + acceleration_enu * dt
+        self._imu_dv_history.append((self._time_s, self._imu_dv_cumulative.copy()))
 
         transition = np.eye(15)
         transition[0:3, 3:6] = np.eye(3) * dt
@@ -274,12 +289,42 @@ class ErrorStateINS:
             np.eye(2) * sigma_m**2,
         )
 
-    def update_velocity(self, measured_velocity: np.ndarray, sigma_m_s: np.ndarray) -> bool:
-        """Принимает трёхкомпонентную скорость радара или VIO без жёсткой отбраковки."""
+    def _imu_dv_at(self, sample_time_s: float) -> np.ndarray | None:
+        """Возвращает накопленное по IMU приращение скорости в момент ``sample_time_s``."""
+        if not self._imu_dv_history:
+            return None
+        if sample_time_s <= self._imu_dv_history[0][0]:
+            return self._imu_dv_history[0][1]
+        if sample_time_s >= self._imu_dv_history[-1][0]:
+            return self._imu_dv_history[-1][1]
+        prev_t, prev_dv = self._imu_dv_history[0]
+        for cur_t, cur_dv in self._imu_dv_history:
+            if cur_t >= sample_time_s:
+                span = cur_t - prev_t
+                if span <= 1e-12:
+                    return cur_dv
+                alpha = (sample_time_s - prev_t) / span
+                return prev_dv + alpha * (cur_dv - prev_dv)
+            prev_t, prev_dv = cur_t, cur_dv
+        return self._imu_dv_history[-1][1]
+
+    def update_velocity(
+        self,
+        measured_velocity: np.ndarray,
+        sigma_m_s: np.ndarray,
+        sample_time_s: float | None = None,
+    ) -> bool:
+        """Принимает трёхкомпонентную скорость радара или VIO с компенсацией задержки."""
+        compensated_velocity = measured_velocity
+        if sample_time_s is not None and sample_time_s < self._time_s - 1e-6:
+            dv_sample = self._imu_dv_at(sample_time_s)
+            if dv_sample is not None:
+                delta_v_delay = self._imu_dv_cumulative - dv_sample
+                compensated_velocity = measured_velocity + delta_v_delay
         matrix = np.zeros((3, 15))
         matrix[0:3, 3:6] = np.eye(3)
         return self._update(
-            measured_velocity - self.solution.velocity,
+            compensated_velocity - self.solution.velocity,
             matrix,
             np.diag(sigma_m_s**2),
             apply_gate=False,

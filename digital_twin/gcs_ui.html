@@ -79,6 +79,11 @@
   .metric { background: #0c141e; border: 1px solid #223142; border-radius: 8px; padding: 10px; min-width: 0; }
   .metric .label { color: var(--muted); font-size: 11px; }
   .metric .value { margin-top: 4px; font: 650 14px var(--mono); overflow-wrap: anywhere; }
+  .metric .delta { margin-top: 4px; font: 600 11px var(--mono); overflow-wrap: anywhere; }
+  .delta-good { color: var(--ok); }
+  .delta-bad { color: var(--err); }
+  .delta-neutral { color: var(--muted); }
+  .compare-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 14px; padding: 10px 14px; border: 1px solid #28647f; background: #38bdf80e; border-radius: 9px; }
   .result-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 10px; }
   .result-card { display: flex; flex-direction: column; gap: 10px; }
   .result-card .meta { color: var(--muted); font-size: 12px; }
@@ -251,7 +256,7 @@
         <div class="card"><h2 id="calculation-mission-name">Миссия</h2><div id="calculation-mission-summary" class="summary-grid"></div>
           <div class="field seed-field" style="margin-top:14px"><label for="inp-seed">Seed случайного сценария (0–99999)</label><input id="inp-seed" type="number" min="0" max="99999" step="1" value="42"></div>
           <div id="calculation-match" class="match-box hidden"></div>
-          <div class="calculation-actions"><button id="btn-calculate" class="primary">Рассчитать</button><button id="btn-force-calculate" class="hidden">Пересчитать принудительно</button></div>
+          <div class="calculation-actions"><button id="btn-calculate" class="primary">Рассчитать</button><button id="btn-force-calculate" class="hidden">Пересчитать принудительно</button><button id="btn-cancel-calculation" class="danger hidden">Отменить расчёт</button></div>
           <div id="calculation-status" class="calculation-status hidden"><div class="calculation-status-header"><span id="calculation-stage">Ожидание</span><span id="calculation-progress-text" class="mono">0%</span></div><div class="calculation-progress"><div id="calculation-progress-fill"></div></div><div id="calculation-elapsed" class="muted" style="margin-top:7px"></div><div id="calculation-error"></div><div id="calculation-ready-actions" class="calculation-actions hidden"><button id="calculation-open-3d" class="primary">Открыть 3D</button><button id="calculation-open-stats">Открыть статистику</button></div></div>
         </div>
       </div>
@@ -265,7 +270,7 @@
       <div id="viewport-wrap"><canvas id="three-canvas"></canvas>
         <div id="hud-pfd"><canvas id="pfd-canvas" width="180" height="180"></canvas><div class="pfd-footer"><span id="pfd-att">R 0.0° · P 0.0°</span><span id="pfd-hdg">HDG 000°</span></div></div>
         <div id="hud-stage"><div class="stage-box"><div><div class="stage-title" id="hud-stage-label">Готово</div><div class="stage-sub" id="hud-clock">T+ 00:00.0</div></div><span id="hud-mag-badge" class="pill pill-ok">Компас</span><span id="hud-water-badge" class="pill pill-info hidden">Над водой</span></div><div class="stage-box"><label><input type="checkbox" id="chk-ellipsoid" checked> 3σ EKF</label><label><input type="checkbox" id="chk-beams" checked> Лучи радара</label></div></div>
-        <div class="viewer-playback"><div class="progress-panel"><div class="prog-header"><span>Таймлайн · клавиши ← и →</span><span id="prog-text">00:00.0</span></div><div class="prog-track" id="prog-track"><div class="prog-fill" id="prog-fill"></div><input id="timeline" class="timeline-input" type="range" min="0" max="600" step="any" value="0" aria-label="Время полёта"></div></div><div class="legend-panel"><div class="leg-row"><span class="swatch" style="background:#60a5fa"></span>Маршрут</div><div class="leg-row"><span class="swatch" style="background:#ef4444"></span>Истина</div><div class="leg-row"><span class="swatch" style="background:#22d3ee"></span>Оценка БИНС</div><div class="leg-row"><span class="swatch" style="background:#f59e0b"></span>Радар</div></div></div>
+        <div class="viewer-playback"><div class="progress-panel"><div class="prog-header"><span>Таймлайн · ←/→ шаг · Пробел пауза · +/− скорость</span><span id="prog-text">00:00.0</span></div><div class="prog-track" id="prog-track"><div class="prog-fill" id="prog-fill"></div><input id="timeline" class="timeline-input" type="range" min="0" max="600" step="any" value="0" aria-label="Время полёта"></div></div><div class="legend-panel"><div class="leg-row"><span class="swatch" style="background:#60a5fa"></span>Маршрут</div><div class="leg-row"><span class="swatch" style="background:#ef4444"></span>Истина</div><div class="leg-row"><span class="swatch" style="background:#22d3ee"></span>Оценка БИНС</div><div class="leg-row"><span class="swatch" style="background:#f59e0b"></span>Радар</div><div class="leg-row hidden" id="leg-emergency"><span class="swatch" style="background:#facc15"></span>Авар. посадка</div></div></div>
       </div>
       <aside id="sidebar">
         <details class="card telemetry-card" open><summary><span id="mission-name">Миссия</span> <span id="mission-result" class="pill pill-info">Готова</span></summary><div class="telemetry-body"><div class="kv-grid"><div class="kv"><div class="k">Время</div><div class="v" id="sum-time">—</div></div><div class="kv"><div class="k">Пройдено</div><div class="v" id="sum-distance">—</div></div><div class="kv"><div class="k">Макс. скорость</div><div class="v" id="sum-speed">—</div></div><div class="kv"><div class="k">Мин. AGL</div><div class="v" id="sum-agl">—</div></div><div class="kv"><div class="k">Энергия</div><div class="v" id="sum-energy">—</div></div><div class="kv"><div class="k">СКО БИНС</div><div class="v" id="sum-nav">—</div></div></div></div></details>
@@ -279,7 +284,7 @@
   </section>
 
   <section id="tab-statistics" class="tab-page">
-    <div class="statistics-toolbar"><select id="result-select-statistics" class="result-picker" aria-label="Расчёт для статистики"><option value="">Выберите сохранённый расчёт</option></select><button id="report-download" disabled>Скачать summary.json</button><button id="report-open-3d" disabled>Открыть 3D</button></div>
+    <div class="statistics-toolbar"><select id="result-select-statistics" class="result-picker" aria-label="Расчёт для статистики"><option value="">Выберите сохранённый расчёт</option></select><select id="result-compare-statistics" class="result-picker" aria-label="Сравнить с расчётом" disabled><option value="">Без сравнения</option></select><button id="report-download" disabled>Скачать summary.json</button><button id="report-open-3d" disabled>Открыть 3D</button><button id="report-delete" class="danger" disabled>Удалить</button></div>
     <div class="page"><div id="statistics-empty" class="empty-state">Сохранённый расчёт не выбран.</div><div id="report-content" class="hidden"></div></div>
   </section>
 </main>

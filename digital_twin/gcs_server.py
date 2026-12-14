@@ -168,16 +168,17 @@ class LiveTwinSimulation(FlightSimulation):
             self._push_event("info", f"Новый этап маршрута → {cur_label}")
             self._prev_label = cur_label
 
-        mag_valid = bool(self.last_magnetometer.valid)
-        if mag_valid != self._prev_mag_valid:
-            if not mag_valid:
-                self._push_event(
-                    "warn",
-                    f"IST8310 отбракован: магнитная аномалия |B|={self.last_magnetometer.field_magnitude_ut:.1f} мкТл (курс ведёт гироскоп)",
-                )
-            else:
-                self._push_event("ok", "Магнитное поле в норме — коррекция курса IST8310 восстановлена")
-            self._prev_mag_valid = mag_valid
+        if self.features.magnetometer:
+            mag_ok = bool(self.magnetic_accepted)
+            if mag_ok != self._prev_mag_valid:
+                if not mag_ok:
+                    self._push_event(
+                        "warn",
+                        f"IST8310 отбракован: магнитная аномалия |B|={self.last_magnetometer.field_magnitude_ut:.1f} мкТл (курс ведёт гироскоп)",
+                    )
+                else:
+                    self._push_event("ok", "Магнитное поле в норме — коррекция курса IST8310 восстановлена")
+                self._prev_mag_valid = mag_ok
 
         if self.features.vio and self.vio_available != self._prev_vio_avail:
             if not self.vio_available:
@@ -397,6 +398,10 @@ class LiveTwinSimulation(FlightSimulation):
         }
 
 
+class CalculationCancelledError(Exception):
+    """Внутреннее исключение для прерывания фонового расчёта по запросу пользователя."""
+
+
 class SimulationManager:
     """Сначала рассчитывает полный полёт, затем выдаёт записанные кадры для 3D.
 
@@ -409,6 +414,7 @@ class SimulationManager:
         """Создаёт пустую станцию: выбор миссии и чтение архива не запускают физику."""
         self.lock = threading.RLock()
         self.calculation_lock = threading.Lock()
+        self._cancel_event = threading.Event()
         self.seed = 42
         self.features = SimulationFeatures()
         self.mission_config = default_mission_config()
@@ -508,7 +514,13 @@ class SimulationManager:
             ],
         }
 
-    def _calculate_recording(self, config: dict[str, Any], seed: int, features: SimulationFeatures) -> Recording:
+    def _calculate_recording(
+        self,
+        config: dict[str, Any],
+        seed: int,
+        features: SimulationFeatures,
+        cancel_event: threading.Event | None = None,
+    ) -> Recording:
         """Выполняет физику в рабочем потоке и сообщает пройденную долю маршрута."""
         started = time.perf_counter()
         frame_period_s = 0.05
@@ -520,6 +532,8 @@ class SimulationManager:
         total = max(float(cumulative[-1]), 1.0)
         last_index = len(route) - 1
         while not sim.completed and sim.time_s < 1800.0:
+            if cancel_event is not None and cancel_event.is_set():
+                raise CalculationCancelledError("Расчёт отменён пользователем")
             sim.step()
             if sim.time_s + 1e-9 >= next_frame_s or sim.completed:
                 frames.append(sim.telemetry_packet())
@@ -546,6 +560,42 @@ class SimulationManager:
         scene = self._build_scene_payload(sim.mission)
         scene["estimated_duration_min"] = sim.time_s / 60.0
         scene["duration_s"] = sim.time_s
+        if sim.failsafe_active and sim.emergency_landing_xy is not None:
+            landing_x = float(sim.emergency_landing_xy[0])
+            landing_y = float(sim.emergency_landing_xy[1])
+            landing_z = float(sim.mission.terrain.height(landing_x, landing_y))
+            path_points: list[dict[str, float]] = []
+            if sim.emergency_start_pos is not None:
+                p = sim.emergency_start_pos
+                path_points.append({
+                    "x": round(float(p[0]), 2),
+                    "y": round(float(p[1]), 2),
+                    "z": round(float(p[2]), 2),
+                })
+            for wp in sim.emergency_waypoints:
+                wx, wy = float(wp[0]), float(wp[1])
+                wz = sim._clamp_bridge_transit_z(
+                    wx,
+                    wy,
+                    max(float(sim.emergency_transit_z), float(sim.mission.terrain.height(wx, wy)) + 8.0),
+                )
+                path_points.append({
+                    "x": round(wx, 2),
+                    "y": round(wy, 2),
+                    "z": round(wz, 2),
+                })
+            path_points.append({
+                "x": round(landing_x, 2),
+                "y": round(landing_y, 2),
+                "z": round(landing_z + 0.4, 2),
+            })
+            scene["emergency_landing"] = {
+                "started_s": round(float(getattr(sim, "emergency_started_s", 0.0)), 2),
+                "relocated": bool(sim.emergency_landing_relocated),
+                "shift_m": round(float(sim.emergency_landing_shift_m), 1),
+                "spot": {"x": round(landing_x, 2), "y": round(landing_y, 2), "z": round(landing_z, 2)},
+                "path": path_points,
+            }
         return Recording.from_simulation(
             sim,
             scene,
@@ -601,6 +651,33 @@ class SimulationManager:
             self.playback_index = 0
             return self._session_payload()
 
+    def delete_result(self, run_id: str) -> dict[str, Any]:
+        """Удаляет сохранённый расчёт и сбрасывает активную запись, если она удалена."""
+        with self.lock:
+            self.store.delete(run_id)
+            if self.recording is not None and self.recording.run_id == run_id:
+                self.recording = None
+                self.playback_index = 0
+            if self._calculation.get("run_id") == run_id:
+                self._calculation["run_id"] = None
+                if self._calculation.get("status") == "ready":
+                    self._calculation.update(status="idle", progress=0.0, stage="Расчёт не запущен")
+            return {"ok": True, "deleted_id": run_id, "results": self.store.list()}
+
+    def get_result_summary(self, run_id: str) -> dict[str, Any]:
+        """Возвращает статистику сохранённого расчёта для сравнения без смены активной 3D-записи."""
+        recording = self.store.load(run_id)
+        return {
+            "run_id": recording.run_id,
+            "created_at": recording.created_at,
+            "name": recording.mission.config["name"],
+            "seed": recording.seed,
+            "frames_count": len(recording.frames),
+            "frame_period_s": recording.frame_period_s,
+            "calculation_time_s": round(recording.calculation_time_s, 3),
+            "statistics": copy.deepcopy(recording.statistics),
+        }
+
     def start_calculation(self, config: dict[str, Any], seed: int, features: SimulationFeatures) -> dict[str, Any]:
         """Проверяет параметры и запускает единственный фоновый расчёт."""
         mission = Mission(config)
@@ -610,6 +687,7 @@ class SimulationManager:
         key = recording_key(mission.to_dict(), seed, features)
         if not self.calculation_lock.acquire(blocking=False):
             raise ValueError("Другой расчёт уже выполняется")
+        self._cancel_event.clear()
         with self.lock:
             self.mission_config = mission.to_dict()
             self.seed = seed
@@ -626,7 +704,11 @@ class SimulationManager:
 
         def worker() -> None:
             try:
-                recording = self._calculate_recording(mission.to_dict(), seed, features)
+                recording = self._calculate_recording(
+                    mission.to_dict(), seed, features, cancel_event=self._cancel_event
+                )
+                if self._cancel_event.is_set():
+                    raise CalculationCancelledError("Расчёт отменён пользователем")
                 with self.lock:
                     self._calculation.update(stage="Сохранение записи", progress=0.995)
                 metadata = self.store.save(recording)
@@ -640,6 +722,13 @@ class SimulationManager:
                         run_id=recording.run_id,
                         result=metadata,
                     )
+            except CalculationCancelledError:
+                with self.lock:
+                    self._calculation.update(
+                        status="cancelled",
+                        stage="Расчёт отменён",
+                        error=None,
+                    )
             except Exception as exc:
                 with self.lock:
                     self._calculation.update(
@@ -652,6 +741,15 @@ class SimulationManager:
 
         threading.Thread(target=worker, name="flight-calculation", daemon=True).start()
         return copy.deepcopy(self._calculation)
+
+    def cancel_calculation(self) -> dict[str, Any]:
+        """Запрашивает остановку текущего фонового расчёта."""
+        with self.lock:
+            if self._calculation.get("status") != "running":
+                return copy.deepcopy(self._calculation)
+            self._cancel_event.set()
+            self._calculation.update(stage="Отмена расчёта…")
+            return copy.deepcopy(self._calculation)
 
     def calculation_status(self) -> dict[str, Any]:
         """Возвращает прогресс без ожидания завершения физического расчёта."""
@@ -875,6 +973,8 @@ class GCSHandler(BaseHTTPRequestHandler):
                     body.get("seed", 42),
                     SimulationFeatures.from_dict(body),
                 ), status=HTTPStatus.ACCEPTED)
+            elif path == "/api/calculation/cancel":
+                self._send_json(MANAGER.cancel_calculation())
             elif path == "/api/results/match":
                 self._send_json(MANAGER.matching_result(
                     body.get("mission", MANAGER.mission_config),
@@ -883,6 +983,10 @@ class GCSHandler(BaseHTTPRequestHandler):
                 ))
             elif path == "/api/results/load":
                 self._send_json(MANAGER.load_result(str(body.get("run_id", ""))))
+            elif path == "/api/results/summary":
+                self._send_json(MANAGER.get_result_summary(str(body.get("run_id", ""))))
+            elif path == "/api/results/delete":
+                self._send_json(MANAGER.delete_result(str(body.get("run_id", ""))))
             elif path == "/api/jump":
                 self._send_json(MANAGER.jump_to_obstacle(int(body.get("obstacle_number", 1))))
             elif path == "/api/seek":

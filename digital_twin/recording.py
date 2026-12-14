@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,7 +18,7 @@ from mission import Mission
 
 
 RECORDING_FORMAT_VERSION = 1
-SIMULATION_MODEL_VERSION = "2026.12-bridge-geometry-v4"
+SIMULATION_MODEL_VERSION = "2026.12-nav-accuracy-safe-landing-v5"
 
 
 def _json_safe(value: Any) -> Any:
@@ -233,3 +234,14 @@ class RecordingStore:
             raise ValueError("Сохранённый расчёт не найден")
         with gzip.open(path, "rt", encoding="utf-8") as file:
             return Recording.from_dict(json.load(file))
+
+    def delete(self, run_id: str) -> None:
+        """Безопасно удаляет каталог сохранённого расчёта после проверки идентификатора."""
+        if Path(run_id).name != run_id or not run_id or any(char not in "0123456789_abcdef" for char in run_id):
+            raise ValueError("Некорректный идентификатор расчёта")
+        run_dir = self.directory / run_id
+        if not run_dir.is_dir() or not (
+            (run_dir / "recording.json.gz").is_file() or (run_dir / "metadata.json").is_file()
+        ):
+            raise ValueError("Сохранённый расчёт не найден")
+        shutil.rmtree(run_dir)

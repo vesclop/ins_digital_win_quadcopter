@@ -8,6 +8,7 @@
 """
 
 import argparse
+from collections import deque
 import csv
 import json
 import math
@@ -147,10 +148,13 @@ class FlightSimulation:
         self.next_doppler_s = 0.0
         self.next_radar_altimeter_s = 0.0
         self.next_log_s = 0.0
-        self.pending_velocity_updates: list[tuple[float, object]] = []
+        self.pending_velocity_updates: list[tuple[float, float, object]] = []
         self.last_barometer = self.barometer.read(self.true_position[2], 15.0, 0.0)
         self.last_magnetometer = self.magnetometer.read(self.true_heading_deg, np.zeros(3), 15.0)
         self.magnetic_accepted = bool(self.last_magnetometer.valid)
+        self._gyro_yaw_deg = self.ins.solution.heading_deg
+        self._mag_consistency_history: deque[tuple[float, float, float]] = deque()
+        self._mag_reject_until_s = 0.0
         self.last_radar_agl_m = 2.0 if self.features.radar_altimeter else float("nan")
         self.last_doppler_reading = None
         self.vio_available = False
@@ -167,6 +171,13 @@ class FlightSimulation:
         self.completion_reason = ""
         self.failsafe_active = False
         self.emergency_landing_xy: np.ndarray | None = None
+        self.emergency_start_pos: np.ndarray | None = None
+        self.emergency_waypoints: list[np.ndarray] = []
+        self.emergency_wp_index: int = 0
+        self.emergency_landing_relocated: bool = False
+        self.emergency_landing_unsafe_reason: str = ""
+        self.emergency_landing_shift_m: float = 0.0
+        self.emergency_transit_z: float = 0.0
         self.flight_events: list[dict] = []
         self._record_log()
 
@@ -197,7 +208,12 @@ class FlightSimulation:
             imu_reading.gyro_rad_s,
             imu_reading.specific_force_m_s2,
             self.dt,
+            time_s=self.time_s,
         )
+        rot_est = rotation_matrix_from_quaternion(self.ins.solution.attitude)
+        omega_enu = rot_est @ (imu_reading.gyro_rad_s - self.ins.solution.gyro_bias)
+        # В ENU +Z направлен вверх (против часовой), а курс отсчитывается по часовой от севера (-Z)
+        self._gyro_yaw_deg = (self._gyro_yaw_deg - math.degrees(float(omega_enu[2])) * self.dt) % 360.0
 
         over_water = self.mission.is_over_water(float(self.true_position[0]), float(self.true_position[1]))
         if self.features.vio:
@@ -211,7 +227,7 @@ class FlightSimulation:
                 reading = self.vio.read(self.true_ground_velocity, self.vio_available)
                 self.next_vio_s += 1.0 / self.vio.sample_rate_hz
                 if reading is not None:
-                    self.pending_velocity_updates.append((self.time_s + 0.12, reading))
+                    self.pending_velocity_updates.append((self.time_s + 0.12, self.time_s, reading))
 
         if self.features.doppler_radar and self.time_s + 1e-9 >= self.next_doppler_s:
             reading = self.doppler_radar.read(
@@ -222,16 +238,20 @@ class FlightSimulation:
             self.last_doppler_reading = reading
             self.next_doppler_s += 1.0 / self.doppler_radar.sample_rate_hz
             self.pending_velocity_updates.append(
-                (self.time_s + self.doppler_radar.delay_s, reading)
+                (self.time_s + self.doppler_radar.delay_s, self.time_s, reading)
             )
 
         ready = [item for item in self.pending_velocity_updates if item[0] <= self.time_s]
         self.pending_velocity_updates = [
             item for item in self.pending_velocity_updates if item[0] > self.time_s
         ]
-        for _, reading in ready:
+        for _, sample_time_s, reading in ready:
             effective_sigma = np.maximum(reading.sigma_m_s, 0.25)
-            if self.ins.update_velocity(reading.velocity_enu_m_s, effective_sigma):
+            if self.ins.update_velocity(
+                reading.velocity_enu_m_s,
+                effective_sigma,
+                sample_time_s=sample_time_s,
+            ):
                 self.velocity_updates += 1
 
         if self.features.barometer and self.time_s + 1e-9 >= self.next_barometer_s:
@@ -264,10 +284,43 @@ class FlightSimulation:
             )
             self.next_magnetometer_s += self.magnetometer.period_s
             self.magnetic_accepted = False
-            if self.last_magnetometer.valid:
+            field_ok = bool(self.last_magnetometer.valid)
+
+            rate_consistent = True
+            if field_ok:
+                ref_entry = None
+                for entry in self._mag_consistency_history:
+                    if entry[0] <= self.time_s - 1.5:
+                        ref_entry = entry
+                    else:
+                        break
+                if ref_entry is not None:
+                    delta_mag = angle_error_deg(self.last_magnetometer.heading_deg, ref_entry[1])
+                    delta_gyro = angle_error_deg(self._gyro_yaw_deg, ref_entry[2])
+                    rate_consistent = abs(angle_error_deg(delta_mag, delta_gyro)) <= 2.5
+
+            if not field_ok or not rate_consistent:
+                self._mag_reject_until_s = max(self._mag_reject_until_s, self.time_s + 1.5)
+                self._mag_consistency_history.clear()
+            elif self.time_s >= self._mag_reject_until_s:
                 self.magnetic_accepted = self.ins.update_heading(
-                    self.last_magnetometer.heading_deg, 1.2, apply_gate=False
+                    self.last_magnetometer.heading_deg,
+                    self.last_magnetometer.adaptive_sigma_deg,
+                    apply_gate=True,
                 )
+                if self.magnetic_accepted:
+                    self._mag_consistency_history.append(
+                        (self.time_s, self.last_magnetometer.heading_deg, self._gyro_yaw_deg)
+                    )
+                    while (
+                        self._mag_consistency_history
+                        and self._mag_consistency_history[0][0] < self.time_s - 2.2
+                    ):
+                        self._mag_consistency_history.popleft()
+                else:
+                    self._mag_reject_until_s = max(self._mag_reject_until_s, self.time_s + 1.0)
+                    self._mag_consistency_history.clear()
+
             if not self.magnetic_accepted:
                 self.magnetic_rejections += 1
 
@@ -371,17 +424,51 @@ class FlightSimulation:
         """Сохраняет текстовое событие с меткой времени для бортового журнала."""
         self.flight_events.append({"t": round(self.time_s, 1), "level": level, "text": text})
 
+    def _clamp_bridge_transit_z(self, x: float, y: float, desired_z: float) -> float:
+        """Удерживает высоту перелёта под декой моста, если аппарат находится ниже его пролёта."""
+        ground_z = float(self.mission.terrain.height(x, y))
+        z = max(desired_z, ground_z + 5.0)
+        for obstacle in self.mission.obstacles:
+            if obstacle.kind != "bridge":
+                continue
+            if self.mission.is_under_bridge_footprint(obstacle, x, y, margin_m=30.0):
+                deck = float(self.mission.terrain.height(obstacle.x, obstacle.y)) + obstacle.deck_agl_m
+                if float(self.ins.solution.position[2]) < deck:
+                    z = min(z, max(ground_z + 4.0, deck - 6.0))
+        return z
+
     def _begin_emergency_landing(self) -> None:
-        """Фиксирует текущие X/Y и переводит аппарат в режим вертикальной аварийной посадки."""
+        """Ищет ближайшую безопасную площадку и переводит аппарат в режим аварийной посадки."""
         if self.failsafe_active or self.completed:
             return
         self.failsafe_active = True
-        self.emergency_landing_xy = self.true_position[:2].copy()
         self.emergency_started_s = self.time_s
-        self._emit_flight_event(
-            "err",
-            f"Критический заряд {self.battery.soc_pct:.1f}%: маршрут прекращён, автоматическая посадка",
+        self.emergency_start_pos = self.true_position.copy()
+        est_pos = self.ins.solution.position
+        est_x, est_y, est_z = float(est_pos[0]), float(est_pos[1]), float(est_pos[2])
+        self.emergency_transit_z = self._clamp_bridge_transit_z(
+            est_x, est_y, max(est_z, float(self.mission.terrain.height(est_x, est_y)) + 12.0)
         )
+        waypoints, relocated, reason, shift_m = self.mission.plan_emergency_landing(
+            est_x, est_y, self.emergency_transit_z
+        )
+        self.emergency_waypoints = waypoints
+        self.emergency_wp_index = 0
+        self.emergency_landing_xy = waypoints[-1]
+        self.emergency_landing_relocated = relocated
+        self.emergency_landing_unsafe_reason = reason
+        self.emergency_landing_shift_m = shift_m
+        if relocated:
+            self._emit_flight_event(
+                "err",
+                f"Критический заряд {self.battery.soc_pct:.1f}%: под дроном {reason}, "
+                f"перелёт к ближайшей безопасной площадке ({shift_m:.0f} м)",
+            )
+        else:
+            self._emit_flight_event(
+                "err",
+                f"Критический заряд {self.battery.soc_pct:.1f}%: маршрут прекращён, автоматическая посадка на месте",
+            )
 
     def _finish_mission(self, failed: bool, reason: str) -> None:
         """Фиксирует признак завершения, успех или отказ и человекочитаемую причину."""
@@ -396,9 +483,32 @@ class FlightSimulation:
         if self.battery.status in {"critical", "depleted"}:
             self._begin_emergency_landing()
         if self.failsafe_active:
-            landing_z = self.mission.terrain.height(*self.emergency_landing_xy) + 0.15
-            target = np.array([*self.emergency_landing_xy, landing_z])
-            target_speed = 2.0
+            est_pos = self.ins.solution.position
+            if not self.emergency_waypoints:
+                self.emergency_waypoints = [self.emergency_landing_xy]
+            active_xy = self.emergency_waypoints[min(self.emergency_wp_index, len(self.emergency_waypoints) - 1)]
+            is_final_leg = self.emergency_wp_index >= len(self.emergency_waypoints) - 1
+            if not is_final_leg and self.battery.status != "depleted":
+                if float(np.linalg.norm(est_pos[:2] - active_xy)) <= 8.0:
+                    self.emergency_wp_index += 1
+                    active_xy = self.emergency_waypoints[self.emergency_wp_index]
+                    is_final_leg = self.emergency_wp_index >= len(self.emergency_waypoints) - 1
+            dist_xy = float(np.linalg.norm(est_pos[:2] - self.emergency_landing_xy))
+            if (not is_final_leg or dist_xy > 4.0) and self.battery.status != "depleted":
+                transit_z = self._clamp_bridge_transit_z(
+                    float(est_pos[0]),
+                    float(est_pos[1]),
+                    max(
+                        self.emergency_transit_z,
+                        float(self.mission.terrain.height(float(est_pos[0]), float(est_pos[1]))) + 8.0,
+                    ),
+                )
+                target = np.array([active_xy[0], active_xy[1], transit_z])
+                target_speed = 6.0
+            else:
+                landing_z = float(self.mission.terrain.height(*self.emergency_landing_xy)) - 5.0
+                target = np.array([*self.emergency_landing_xy, landing_z])
+                target_speed = 1.8
         else:
             target_waypoint = self.mission.waypoints[self.target_index]
             target = self.mission.route_array[self.target_index]
@@ -442,9 +552,27 @@ class FlightSimulation:
                 self._begin_emergency_landing()
 
         true_agl = self.true_position[2] - ground_z
-        if self.failsafe_active and true_agl <= 0.35 and self.time_s - self.emergency_started_s > 2.0:
-            self._finish_mission(True, "Аварийная посадка из-за критического заряда")
-        elif not self.failsafe_active:
+        if self.failsafe_active:
+            collision = self.mission.obstacle_collision(self.true_position)
+            dist_xy = float(np.linalg.norm(self.ins.solution.position[:2] - self.emergency_landing_xy))
+            if collision is not None:
+                self._finish_mission(True, f"Столкновение при аварийной посадке: {collision}")
+            elif (
+                true_agl <= 0.35
+                and (dist_xy <= 8.0 or self.battery.status == "depleted")
+                and self.time_s - self.emergency_started_s > 2.0
+            ):
+                if (
+                    self.emergency_landing_relocated
+                    and not self.mission.is_over_water(float(self.true_position[0]), float(self.true_position[1]))
+                ):
+                    self._finish_mission(
+                        True,
+                        f"Аварийная посадка на ближайшую безопасную площадку (смещение {self.emergency_landing_shift_m:.0f} м)",
+                    )
+                else:
+                    self._finish_mission(True, "Аварийная посадка из-за критического заряда")
+        else:
             collision = self.mission.obstacle_collision(self.true_position)
             if collision is not None:
                 self._finish_mission(True, f"Столкновение: {collision}")
@@ -553,6 +681,12 @@ class FlightSimulation:
             "failed": self.failed,
             "completion_reason": self.completion_reason,
             "failsafe_active": self.failsafe_active,
+            "emergency_landing_relocated": self.emergency_landing_relocated,
+            "emergency_landing_shift_m": round(self.emergency_landing_shift_m, 1),
+            "emergency_landing_over_water": bool(
+                self.failsafe_active
+                and self.mission.is_over_water(float(self.true_position[0]), float(self.true_position[1]))
+            ),
             "enabled_features": self.features.as_dict(),
             "flight_time_s": self.time_s,
             "ideal_route_length_m": self.mission.ideal_length_m,
