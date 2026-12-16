@@ -216,22 +216,25 @@ class Terrain:
         error = 1.4 * np.sin(x_array / 370.0) + 0.8 * np.cos(y_array / 120.0)
         return self.height(x, y) + error
 
-    def vio_available(self, x: float, y: float) -> bool:
-        """Определяет доступность VIO по слаботекстурированному полю и тени моста.
-
-        В зоне однородного поля (2550..2750 м на полигоне ТЗ) и в тени под мостом
-        визуальная одометрия теряет трекинг особенностей и возвращает отказ.
-        """
-        low_texture_field = 2550.0 < x < 2750.0 if self.assignment else False
-        bridge_shadow = False
+    def vio_quality(self, x: float, y: float) -> float:
+        """Возвращает качество нижней VIO от 0 до 1 с плавными зонами деградации."""
+        quality = 1.0
+        if self.assignment:
+            field_distance = max(2550.0 - x, 0.0, x - 2750.0)
+            quality = min(quality, 0.05 + 0.95 * np.clip(field_distance / 90.0, 0.0, 1.0))
         for obstacle in self.obstacles:
             if obstacle.kind != "bridge":
                 continue
             along, across = bridge_coordinates(obstacle, x, y)
-            if abs(along) < obstacle.length_m / 2.0 + 10.0 and abs(across) < obstacle.width_m / 2.0 + 10.0:
-                bridge_shadow = True
-                break
-        return not (low_texture_field or bridge_shadow)
+            outside_along = max(abs(float(along)) - (obstacle.length_m / 2.0 + 10.0), 0.0)
+            outside_across = max(abs(float(across)) - (obstacle.width_m / 2.0 + 10.0), 0.0)
+            shadow_distance = hypot(outside_along, outside_across)
+            quality = min(quality, 0.05 + 0.95 * np.clip(shadow_distance / 45.0, 0.0, 1.0))
+        return float(np.clip(quality, 0.0, 1.0))
+
+    def vio_available(self, x: float, y: float) -> bool:
+        """Сохраняет бинарную проверку доступности для внешних вызовов."""
+        return self.vio_quality(x, y) >= 0.18
 
     def magnetic_disturbance_enu_ut(self, x: float, y: float) -> np.ndarray:
         """Суммирует магнитные помехи стальных мостов в координатах ENU, мкТл.

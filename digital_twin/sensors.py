@@ -270,29 +270,174 @@ class VelocityReading:
     doppler_frequencies_hz: np.ndarray | None = None
 
 
+@dataclass(frozen=True)
+class VioReading:
+    """Скорость в осях корпуса, качество трекинга и задержка обработки кадра."""
+
+    velocity_body_m_s: np.ndarray
+    sigma_m_s: np.ndarray
+    delay_s: float
+    quality: float
+    tracking_status: str
+
+
 class VisualOdometry:
-    """Упрощённая VIO с ошибкой масштаба, дрейфом смещения и потерей текстуры."""
+    """Стерео-VIO с коррелированными ошибками, деградацией и повторным захватом."""
 
     sample_rate_hz = 20.0
 
     def __init__(self, rng: np.random.Generator):
-        """Выбирает постоянную ошибку масштаба и начальное смещение скорости."""
+        """Создаёт начальные ошибки масштаба и смещения в осях корпуса."""
         self.rng = rng
-        self.scale_error = rng.normal(0.0, 0.008)
-        self.bias_enu_m_s = rng.normal(0.0, 0.025, 3)
+        self.scale_error = rng.normal(0.0, 0.006)
+        self.bias_body_m_s = rng.normal(0.0, 0.025, 3)
+        self.quality = 1.0
+        self.tracking_status = "tracking"
+        self.dropped_frames = 0
+        self._low_quality_s = 0.0
+        self._recovery_remaining_s = 0.0
 
-    def read(self, ground_velocity_enu: np.ndarray, available: bool) -> VelocityReading | None:
-        """Возвращает зашумлённую скорость либо ``None`` при потере визуального слежения."""
-        if not available:
-            return None
-        self.bias_enu_m_s += self.rng.normal(0.0, 0.00035, 3)
-        self.bias_enu_m_s[2] *= 0.3
-        measured = (
-            ground_velocity_enu * (1.0 + self.scale_error)
-            + self.bias_enu_m_s
-            + self.rng.normal(0.0, 0.12, 3)
+    @property
+    def tracking_available(self) -> bool:
+        """Показывает, формирует ли VIO измерения в текущем состоянии трекинга."""
+        return (
+            self.tracking_status in {"tracking", "degraded"}
+            and self.quality >= 0.18
         )
-        return VelocityReading(measured, np.array([0.16, 0.16, 0.22]))
+
+    def _update_tracking(self) -> None:
+        dt = 1.0 / self.sample_rate_hz
+        self._low_quality_s = self._low_quality_s + dt if self.quality < 0.12 else 0.0
+        if self.tracking_status != "lost" and self._low_quality_s >= 0.25:
+            self.tracking_status = "lost"
+
+        if self.tracking_status == "lost":
+            if self.quality >= 0.50:
+                self.tracking_status = "recovery"
+                self._recovery_remaining_s = 0.75
+                self.bias_body_m_s = self.rng.normal(0.0, 0.04, 3)
+                self.scale_error = 0.5 * self.scale_error + self.rng.normal(0.0, 0.004)
+        elif self.tracking_status == "recovery":
+            if self.quality < 0.30:
+                self.tracking_status = "lost"
+            else:
+                self._recovery_remaining_s -= dt
+                if self._recovery_remaining_s <= 0.0:
+                    self.tracking_status = "tracking"
+        else:
+            self.tracking_status = "degraded" if self.quality < 0.55 else "tracking"
+
+    def read(
+        self,
+        ground_velocity_enu: np.ndarray,
+        rotation_body_to_enu: np.ndarray,
+        quality: float,
+    ) -> VioReading | None:
+        """Возвращает скорость в осях корпуса либо ``None`` при потере/пропуске кадра."""
+        self.quality = float(np.clip(quality, 0.0, 1.0))
+        self._update_tracking()
+        if not self.tracking_available:
+            return None
+        if self.rng.random() < 0.03 + 0.35 * (1.0 - self.quality):
+            self.dropped_frames += 1
+            return None
+
+        dt = 1.0 / self.sample_rate_hz
+        self.scale_error += self.rng.normal(0.0, 0.00002 * np.sqrt(dt))
+        self.bias_body_m_s += (
+            -self.bias_body_m_s / 12.0 * dt
+            + self.rng.normal(0.0, 0.004 * np.sqrt(dt), 3)
+        )
+        velocity_body = rotation_body_to_enu.T @ ground_velocity_enu
+        noise_sigma = np.array([0.07, 0.07, 0.10]) * (1.0 + 2.0 * (1.0 - self.quality))
+        measured = (
+            velocity_body * (1.0 + self.scale_error)
+            + self.bias_body_m_s
+            + self.rng.normal(0.0, noise_sigma, 3)
+        )
+        speed_m_s = float(np.linalg.norm(ground_velocity_enu))
+        sigma = np.sqrt(noise_sigma**2 + (abs(self.scale_error) * speed_m_s) ** 2)
+        delay_s = 0.07 + 0.06 * (1.0 - self.quality) + self.rng.uniform(0.0, 0.025)
+        return VioReading(
+            measured,
+            sigma,
+            delay_s,
+            self.quality,
+            self.tracking_status,
+        )
+
+
+@dataclass(frozen=True)
+class ShorelineReading:
+    """Горизонт и направленная ось берега в локальных координатах моста."""
+
+    up_body: np.ndarray
+    shore_axis_heading_deg: float
+    along_offset_m: float
+    along_axis_enu: np.ndarray
+    bridge_center_xy: np.ndarray
+    sigma_tilt_deg: float
+    sigma_heading_deg: float
+    sigma_along_m: float
+    quality: float
+
+
+class ShorelineVision:
+    """Модель передних/боковых камер, видящих горизонт и берег под мостом."""
+
+    sample_rate_hz = 10.0
+
+    def __init__(self, rng: np.random.Generator):
+        self.rng = rng
+
+    def read(
+        self,
+        position: np.ndarray,
+        rotation_body_to_enu: np.ndarray,
+        heading_deg: float,
+        obstacle,
+    ) -> ShorelineReading | None:
+        """Формирует измерения, если берег виден из области пролёта моста."""
+        angle = obstacle.angle_deg * np.pi / 180.0
+        along_axis = np.array([np.cos(angle), np.sin(angle)])
+        dx = float(position[0] - obstacle.x)
+        dy = float(position[1] - obstacle.y)
+        along = dx * along_axis[0] + dy * along_axis[1]
+        across = -dx * along_axis[1] + dy * along_axis[0]
+        if (
+            abs(along) >= obstacle.length_m / 2.0 + 10.0
+            or abs(across) >= obstacle.width_m / 2.0 + 10.0
+        ):
+            return None
+
+        river_axis_heading = degrees(atan2(-along_axis[1], along_axis[0])) % 360.0
+        axis_error = abs((heading_deg - river_axis_heading + 90.0) % 180.0 - 90.0)
+        if axis_error > 70.0:
+            return None
+        quality = float(np.clip(1.0 - axis_error / 100.0, 0.35, 1.0))
+
+        shore_half_distance_m = min(140.0, max(30.0, obstacle.length_m / 2.0 - 30.0))
+        nearest_bank_distance_m = max(5.0, shore_half_distance_m - abs(along))
+        sigma_tilt_deg = 0.25 + 0.45 * (1.0 - quality)
+        sigma_heading_deg = 1.2 + 1.8 * (1.0 - quality)
+        sigma_along_m = (2.5 + 0.05 * nearest_bank_distance_m) / (0.7 + 0.3 * quality)
+
+        up_body = rotation_body_to_enu.T @ np.array([0.0, 0.0, 1.0])
+        up_body[:2] += self.rng.normal(0.0, np.tan(np.deg2rad(sigma_tilt_deg)), 2)
+        up_body /= np.linalg.norm(up_body)
+        measured_axis = (river_axis_heading + self.rng.normal(0.0, sigma_heading_deg)) % 180.0
+        measured_along = along + self.rng.normal(0.0, sigma_along_m)
+        return ShorelineReading(
+            up_body,
+            measured_axis,
+            measured_along,
+            along_axis,
+            np.array([obstacle.x, obstacle.y]),
+            sigma_tilt_deg,
+            sigma_heading_deg,
+            sigma_along_m,
+            quality,
+        )
 
 
 class IWR6843AOPDopplerRadar:

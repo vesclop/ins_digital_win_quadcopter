@@ -662,7 +662,12 @@
         ? `V ${radar.speed_m_s.toFixed(2)} м/с · |fD| ${radar.mean_freq_hz.toFixed(0)} Гц · EKF ${radar.updates} · лучи [${radar.beams.map(value => value.toFixed(1)).join(", ")}] м/с`
         : "Доплеровская коррекция скорости отключена";
       const optional = packet.sensors.opt, features = packet.features;
-      $("#opt-val").textContent = `VIO: ${features.vio ? optional.vio_available ? "работает" : "потеря" : "отключена"} · РВ: ${features.radar_altimeter && optional.radar_agl_m != null ? `${optional.radar_agl_m.toFixed(1)} м` : "отключён"} · Ориентиры: ${features.landmark_correction ? `${optional.fixes_ok}/${optional.fixes_ok + optional.fixes_fail}` : "отключены"}`;
+      const vioStates = { tracking: "работает", degraded: "деградация", lost: "потеря", recovery: "захват" };
+      const vioText = features.vio
+        ? `${vioStates[optional.vio_status] || optional.vio_status} ${Math.round(100 * (optional.vio_quality ?? 0))}%`
+        : "отключена";
+      const shoreText = optional.shoreline_active ? " · Берег: горизонт/курс/поперечная привязка" : "";
+      $("#opt-val").textContent = `VIO: ${vioText}${shoreText} · РВ: ${features.radar_altimeter && optional.radar_agl_m != null ? `${optional.radar_agl_m.toFixed(1)} м` : "отключён"} · Ориентиры: ${features.landmark_correction ? `${optional.fixes_ok}/${optional.fixes_ok + optional.fixes_fail}` : "отключены"}`;
       hist.push({
         t: packet.t, nav3d: packet.errors.nav_3d, sig3: sigma, route3d: packet.errors.route_3d,
         magB: magnetometer.field_ut, zTrue: packet.true.z, zBaro: barometer.alt_m,

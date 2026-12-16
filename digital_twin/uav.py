@@ -19,6 +19,7 @@ import numpy as np
 
 from battery import BatteryModel
 from configuration import SimulationFeatures
+from landmarks import LandmarkMap, StereoLandmarkCamera
 from mission import Mission
 from navigation import (
     GRAVITY_ENU,
@@ -37,6 +38,7 @@ from sensors import (
     IWR6843AOPDopplerRadar,
     IST8310Magnetometer,
     RadarAltimeter,
+    ShorelineVision,
     VisualOdometry,
     angle_error_deg,
 )
@@ -47,6 +49,7 @@ class UAV:
     def __init__(self):
         """Задаёт инерцию регулятора и предельные ускорение, рывок и вертикальную скорость."""
         self.commanded_velocity = np.zeros(3)
+        self.desired_velocity = np.zeros(3)
         self.commanded_acceleration = np.zeros(3)
         self.response_s = 0.55
         self.max_horizontal_acceleration_m_s2 = 3.2
@@ -70,7 +73,10 @@ class UAV:
         if desired_speed > speed_limit:
             desired *= speed_limit / desired_speed
         desired[2] = float(np.clip(desired[2], -3.0, 4.0))
-        acceleration = (desired - self.commanded_velocity) / self.response_s
+        guidance_response_s = 0.30
+        desired_blend = 1.0 - math.exp(-dt / guidance_response_s)
+        self.desired_velocity += (desired - self.desired_velocity) * desired_blend
+        acceleration = (self.desired_velocity - self.commanded_velocity) / self.response_s
         horizontal_acceleration = float(np.linalg.norm(acceleration[:2]))
         if horizontal_acceleration > self.max_horizontal_acceleration_m_s2:
             acceleration[:2] *= self.max_horizontal_acceleration_m_s2 / horizontal_acceleration
@@ -121,6 +127,8 @@ class FlightSimulation:
         initial_specific_force = -GRAVITY_ENU
         initial_rotation = rotation_from_specific_force(initial_specific_force, self.true_heading_deg)
         self.true_attitude = quaternion_from_rotation_matrix(initial_rotation)
+        self._attitude_force_lead_enu = initial_specific_force.copy()
+        self._attitude_specific_force_enu = initial_specific_force.copy()
         self.true_omega_rad_s = np.zeros(3)
         self.true_specific_force_body = initial_rotation.T @ initial_specific_force
 
@@ -135,6 +143,9 @@ class FlightSimulation:
         self.barometer = BMP390Barometer(self.true_position[2], self.rng)
         self.magnetometer = IST8310Magnetometer(self.rng)
         self.vio = VisualOdometry(self.rng)
+        self.shoreline_vision = ShorelineVision(self.rng)
+        self.landmark_map = LandmarkMap(self.mission)
+        self.landmark_camera = StereoLandmarkCamera(self.rng)
         self.doppler_radar = IWR6843AOPDopplerRadar(self.rng)
         self.radar_altimeter = RadarAltimeter(self.rng)
 
@@ -145,10 +156,11 @@ class FlightSimulation:
         self.next_barometer_s = 0.0
         self.next_magnetometer_s = 0.0
         self.next_vio_s = 0.0
+        self.next_shoreline_s = 0.0
         self.next_doppler_s = 0.0
         self.next_radar_altimeter_s = 0.0
         self.next_log_s = 0.0
-        self.pending_velocity_updates: list[tuple[float, float, object]] = []
+        self.pending_velocity_updates: list[tuple[float, float, str, object, np.ndarray | None]] = []
         self.last_barometer = self.barometer.read(self.true_position[2], 15.0, 0.0)
         self.last_magnetometer = self.magnetometer.read(self.true_heading_deg, np.zeros(3), 15.0)
         self.magnetic_accepted = bool(self.last_magnetometer.valid)
@@ -157,9 +169,28 @@ class FlightSimulation:
         self._mag_reject_until_s = 0.0
         self.last_radar_agl_m = 2.0 if self.features.radar_altimeter else float("nan")
         self.last_doppler_reading = None
-        self.vio_available = False
+        self.vio_available = bool(self.features.vio)
+        self.vio_updates = 0
+        self.vio_rejections = 0
+        self.radar_updates = 0
+        self.shoreline_active = False
+        self.shoreline_active_s = 0.0
+        self.horizon_accepted = False
+        self.shore_heading_accepted = False
+        self.shore_position_accepted = False
+        self.horizon_updates = 0
+        self.shore_heading_updates = 0
+        self.shore_position_updates = 0
+        self.shoreline_rejections = 0
         self.last_fix_accepted = False
-        self.attempted_obstacles: set[int] = set()
+        self.landmark_attempt_counts: dict[int, int] = {}
+        self.landmark_fix_attempts = 0
+        self.next_landmark_fix_s = 0.0
+        self.pending_landmark_updates: list[tuple[float, object]] = []
+        self.landmark_measurements_count = 0
+        self.landmark_visible_points_total = 0
+        self.landmark_reprojection_total_m = 0.0
+        self.landmark_range_total_m = 0.0
         self.successful_fixes = 0
         self.failed_fixes = 0
         self.magnetic_rejections = 0
@@ -217,17 +248,34 @@ class FlightSimulation:
 
         over_water = self.mission.is_over_water(float(self.true_position[0]), float(self.true_position[1]))
         if self.features.vio:
-            self.vio_available = self.mission.terrain.vio_available(
-                self.true_position[0], self.true_position[1]
-            )
-            if not self.vio_available:
-                self.vio_outage_s += self.dt
-
             if self.time_s + 1e-9 >= self.next_vio_s:
-                reading = self.vio.read(self.true_ground_velocity, self.vio_available)
+                environment_quality = self.mission.terrain.vio_quality(
+                    self.true_position[0], self.true_position[1]
+                )
+                angular_rate_deg_s = float(np.linalg.norm(np.rad2deg(self.true_omega_rad_s)))
+                motion_quality = 1.0 - 0.35 * np.clip((angular_rate_deg_s - 45.0) / 135.0, 0.0, 1.0)
+                speed_m_s = float(np.linalg.norm(self.true_ground_velocity))
+                motion_quality *= 1.0 - 0.20 * np.clip((speed_m_s - 15.0) / 10.0, 0.0, 1.0)
+                reading = self.vio.read(
+                    self.true_ground_velocity,
+                    rotation_matrix_from_quaternion(self.true_attitude),
+                    environment_quality * motion_quality,
+                )
                 self.next_vio_s += 1.0 / self.vio.sample_rate_hz
                 if reading is not None:
-                    self.pending_velocity_updates.append((self.time_s + 0.12, self.time_s, reading))
+                    capture_rotation = rotation_matrix_from_quaternion(self.ins.solution.attitude)
+                    self.pending_velocity_updates.append((
+                        self.time_s + reading.delay_s,
+                        self.time_s,
+                        "vio",
+                        reading,
+                        capture_rotation,
+                    ))
+            self.vio_available = self.vio.tracking_available
+            if not self.vio_available:
+                self.vio_outage_s += self.dt
+            if self.shoreline_active:
+                self.shoreline_active_s += self.dt
 
         if self.features.doppler_radar and self.time_s + 1e-9 >= self.next_doppler_s:
             reading = self.doppler_radar.read(
@@ -237,22 +285,39 @@ class FlightSimulation:
             )
             self.last_doppler_reading = reading
             self.next_doppler_s += 1.0 / self.doppler_radar.sample_rate_hz
-            self.pending_velocity_updates.append(
-                (self.time_s + self.doppler_radar.delay_s, self.time_s, reading)
-            )
+            self.pending_velocity_updates.append((
+                self.time_s + self.doppler_radar.delay_s,
+                self.time_s,
+                "radar",
+                reading,
+                None,
+            ))
 
         ready = [item for item in self.pending_velocity_updates if item[0] <= self.time_s]
         self.pending_velocity_updates = [
             item for item in self.pending_velocity_updates if item[0] > self.time_s
         ]
-        for _, sample_time_s, reading in ready:
-            effective_sigma = np.maximum(reading.sigma_m_s, 0.25)
-            if self.ins.update_velocity(
-                reading.velocity_enu_m_s,
+        for _, sample_time_s, source, reading, capture_rotation in ready:
+            if source == "vio":
+                measured_velocity = capture_rotation @ reading.velocity_body_m_s
+                effective_sigma = np.maximum(reading.sigma_m_s, np.array([0.30, 0.30, 0.35]))
+            else:
+                measured_velocity = reading.velocity_enu_m_s
+                effective_sigma = np.maximum(reading.sigma_m_s, 0.25)
+            accepted = self.ins.update_velocity(
+                measured_velocity,
                 effective_sigma,
                 sample_time_s=sample_time_s,
-            ):
+                apply_gate=source == "vio",
+            )
+            if accepted:
                 self.velocity_updates += 1
+                if source == "vio":
+                    self.vio_updates += 1
+                else:
+                    self.radar_updates += 1
+            elif source == "vio":
+                self.vio_rejections += 1
 
         if self.features.barometer and self.time_s + 1e-9 >= self.next_barometer_s:
             self.last_barometer = self.barometer.read(
@@ -324,32 +389,135 @@ class FlightSimulation:
             if not self.magnetic_accepted:
                 self.magnetic_rejections += 1
 
+        self._update_shoreline_vision()
+
+        self._update_landmark_navigation()
+
+    def _update_landmark_navigation(self) -> None:
+        """Формирует стереоизмерения ориентиров и применяет их после задержки камеры."""
         self.last_fix_accepted = False
-        if self.features.landmark_correction:
-            for obstacle in self.mission.obstacles:
-                if obstacle.number in self.attempted_obstacles:
+        if not self.features.landmark_correction:
+            return
+        if self.time_s + 1e-9 >= self.next_landmark_fix_s:
+            self.next_landmark_fix_s += 1.0
+            rotation = rotation_matrix_from_quaternion(self.true_attitude)
+            for landmark in self.landmark_map.landmarks:
+                attempts = self.landmark_attempt_counts.get(landmark.number, 0)
+                if attempts >= 30:
                     continue
-                distance = np.linalg.norm(
-                    self.true_position[:2] - np.array([obstacle.x, obstacle.y])
+                distance = np.linalg.norm(self.true_position[:2] - landmark.center_enu[:2])
+                if distance > 100.0:
+                    continue
+                self.landmark_attempt_counts[landmark.number] = attempts + 1
+                self.landmark_fix_attempts += 1
+                measurement = self.landmark_camera.read(
+                    landmark,
+                    self.true_position,
+                    rotation,
+                    self.true_omega_rad_s,
                 )
-                if distance <= 120.0:
-                    self.attempted_obstacles.add(obstacle.number)
-                    if self.rng.random() < 0.70:
-                        measured_xy = self.true_position[:2] + self.rng.normal(0.0, 2.0, 2)
-                        self.last_fix_accepted = self.ins.update_horizontal_position(
-                            measured_xy, 2.5
-                        )
-                        if self.last_fix_accepted:
-                            self.successful_fixes += 1
-                        else:
-                            self.failed_fixes += 1
-                    else:
-                        self.failed_fixes += 1
+                if measurement is None:
+                    self.failed_fixes += 1
+                    continue
+                self.pending_landmark_updates.append((self.time_s + measurement.delay_s, measurement))
+                self.landmark_measurements_count += 1
+                self.landmark_visible_points_total += measurement.visible_points
+                self.landmark_reprojection_total_m += measurement.reprojection_error_m
+                self.landmark_range_total_m += measurement.range_m
+
+        ready = [item for item in self.pending_landmark_updates if item[0] <= self.time_s]
+        self.pending_landmark_updates = [
+            item for item in self.pending_landmark_updates if item[0] > self.time_s
+        ]
+        for _, measurement in ready:
+            accepted = self.ins.update_landmark_relative(
+                measurement.relative_position_body,
+                measurement.landmark.center_enu,
+                self.landmark_camera.offset_body,
+                measurement.covariance,
+            )
+            if accepted:
+                self.successful_fixes += 1
+                self.last_fix_accepted = True
+            else:
+                self.failed_fixes += 1
+
+    def _update_shoreline_vision(self) -> None:
+        """Использует горизонт и известную ось берега, когда нижняя VIO в тени моста."""
+        if not self.features.vio or self.time_s + 1e-9 < self.next_shoreline_s:
+            return
+        self.next_shoreline_s += 1.0 / self.shoreline_vision.sample_rate_hz
+        self.shoreline_active = False
+        self.horizon_accepted = False
+        self.shore_heading_accepted = False
+        self.shore_position_accepted = False
+        rotation = rotation_matrix_from_quaternion(self.true_attitude)
+        for obstacle in self.mission.obstacles:
+            if obstacle.kind != "bridge":
+                continue
+            reading = self.shoreline_vision.read(
+                self.true_position,
+                rotation,
+                self.true_heading_deg,
+                obstacle,
+            )
+            if reading is None:
+                continue
+            self.shoreline_active = True
+
+            self.horizon_accepted = self.ins.update_horizon(
+                reading.up_body,
+                reading.sigma_tilt_deg,
+            )
+            if self.horizon_accepted:
+                self.horizon_updates += 1
+            else:
+                self.shoreline_rejections += 1
+
+            candidates = (
+                reading.shore_axis_heading_deg,
+                (reading.shore_axis_heading_deg + 180.0) % 360.0,
+            )
+            measured_heading = min(
+                candidates,
+                key=lambda value: abs(angle_error_deg(value, self.estimated_heading_deg)),
+            )
+            self.shore_heading_accepted = self.ins.update_heading(
+                measured_heading,
+                reading.sigma_heading_deg,
+            )
+            if self.shore_heading_accepted:
+                self.shore_heading_updates += 1
+            else:
+                self.shoreline_rejections += 1
+
+            self.shore_position_accepted = self.ins.update_lateral_position(
+                reading.along_axis_enu,
+                reading.bridge_center_xy,
+                reading.along_offset_m,
+                reading.sigma_along_m,
+            )
+            if self.shore_position_accepted:
+                self.shore_position_updates += 1
+            else:
+                self.shoreline_rejections += 1
+            break
 
     def _update_true_attitude(self, commanded_acceleration: np.ndarray) -> None:
-        """Переводит командное ускорение в истинные ориентацию, угловую скорость и удельную силу."""
+        """Плавно изменяет наклон, сохраняя фактическую удельную силу и ограничение курса."""
         specific_force_enu = commanded_acceleration - GRAVITY_ENU
-        rotation = rotation_from_specific_force(specific_force_enu, self.true_heading_deg)
+        response_s = 0.30
+        blend = 1.0 - math.exp(-self.dt / response_s)
+        self._attitude_force_lead_enu += (
+            specific_force_enu - self._attitude_force_lead_enu
+        ) * blend
+        self._attitude_specific_force_enu += (
+            self._attitude_force_lead_enu - self._attitude_specific_force_enu
+        ) * blend
+        rotation = rotation_from_specific_force(
+            self._attitude_specific_force_enu,
+            self.true_heading_deg,
+        )
         new_attitude = quaternion_from_rotation_matrix(rotation)
         relative = quaternion_multiply(
             quaternion_conjugate(self.true_attitude), new_attitude
@@ -406,6 +574,14 @@ class FlightSimulation:
             "magnetic_accepted": int(self.magnetic_accepted),
             "magnetic_field_ut": self.last_magnetometer.field_magnitude_ut,
             "vio_available": int(self.vio_available),
+            "vio_quality": self.vio.quality,
+            "vio_tracking_status": self.vio.tracking_status,
+            "vio_updates": self.vio_updates,
+            "vio_rejections": self.vio_rejections,
+            "shoreline_active": int(self.shoreline_active),
+            "horizon_accepted": int(self.horizon_accepted),
+            "shore_heading_accepted": int(self.shore_heading_accepted),
+            "shore_position_accepted": int(self.shore_position_accepted),
             "position_fix_accepted": int(self.last_fix_accepted),
             "gyro_bias_estimate_deg_s": float(np.linalg.norm(np.rad2deg(state.gyro_bias))),
             "accel_bias_estimate_m_s2": float(np.linalg.norm(state.accelerometer_bias)),
@@ -534,7 +710,10 @@ class FlightSimulation:
                 self.true_ground_velocity[0], self.true_ground_velocity[1]
             )) % 360.0
             heading_change = angle_error_deg(desired_heading, self.true_heading_deg)
-            maximum_change = 95.0 * self.dt
+            heading_response_s = 0.35
+            heading_blend = 1.0 - math.exp(-self.dt / heading_response_s)
+            heading_change *= heading_blend
+            maximum_change = 70.0 * self.dt
             heading_change = float(np.clip(heading_change, -maximum_change, maximum_change))
             self.true_heading_deg = (self.true_heading_deg + heading_change) % 360.0
         self._update_true_attitude(commanded_acceleration)
@@ -704,12 +883,33 @@ class FlightSimulation:
             "heading_error_max_abs_deg": float(np.max(np.abs(heading_error))),
             "minimum_agl_m": float(np.min(agl)),
             "minimum_en_route_agl_m": float(np.min(cruise_agl)),
-            "map_fix_attempts": len(self.attempted_obstacles),
+            "map_fix_attempts": self.landmark_fix_attempts,
             "map_corrections": self.successful_fixes,
             "failed_map_fixes": self.failed_fixes,
+            "landmark_mean_visible_points": (
+                self.landmark_visible_points_total / self.landmark_measurements_count
+                if self.landmark_measurements_count else 0.0
+            ),
+            "landmark_mean_reprojection_m": (
+                self.landmark_reprojection_total_m / self.landmark_measurements_count
+                if self.landmark_measurements_count else 0.0
+            ),
+            "landmark_mean_range_m": (
+                self.landmark_range_total_m / self.landmark_measurements_count
+                if self.landmark_measurements_count else 0.0
+            ),
             "magnetic_rejections": self.magnetic_rejections,
             "velocity_updates": self.velocity_updates,
+            "radar_velocity_updates": self.radar_updates,
+            "vio_velocity_updates": self.vio_updates,
+            "vio_rejections": self.vio_rejections,
+            "vio_dropped_frames": self.vio.dropped_frames,
             "vio_outage_s": self.vio_outage_s,
+            "shoreline_active_s": self.shoreline_active_s,
+            "horizon_updates": self.horizon_updates,
+            "shore_heading_updates": self.shore_heading_updates,
+            "shore_position_updates": self.shore_position_updates,
+            "shoreline_rejections": self.shoreline_rejections,
             "final_gyro_bias_estimate_deg_s": float(np.linalg.norm(np.rad2deg(self.ins.solution.gyro_bias))),
             "final_accel_bias_estimate_m_s2": float(np.linalg.norm(self.ins.solution.accelerometer_bias)),
             "no_fly_zone_violations": no_fly_violations,
@@ -768,9 +968,13 @@ def _print_summary(statistics: dict) -> None:
     else:
         print("Привязка по ориентирам отключена")
     if features["vio"]:
-        print(f"VIO недоступна {statistics['vio_outage_s']:.1f} с")
+        print(f"VIO недоступна {statistics['vio_outage_s']:.1f} с; "
+              f"принято {statistics['vio_velocity_updates']}, отбраковано {statistics['vio_rejections']}")
+        print(f"Видимость берега {statistics['shoreline_active_s']:.1f} с; "
+              f"горизонт/курс/поперечная позиция: {statistics['horizon_updates']}/"
+              f"{statistics['shore_heading_updates']}/{statistics['shore_position_updates']}")
     else:
-        print("VIO отключена")
+        print("VIO и визуальная привязка по берегу отключены")
     print(f"Минимальная высота на маршруте: {statistics['minimum_en_route_agl_m']:.2f} м")
     print(f"Нарушений запретной зоны: {statistics['no_fly_zone_violations']}")
     if statistics["bridge_deck_clearance_m"] is not None:

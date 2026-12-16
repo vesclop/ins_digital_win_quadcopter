@@ -532,9 +532,17 @@
       ])}
       <section class="report-section"><h2>Датчики и каналы коррекции</h2><div class="report-features">${features}</div><div class="report-grid">${[
         ["Обновления скорости EKF", s.velocity_updates, d(s.velocity_updates, cs?.velocity_updates, 0, "", null)],
+        ["Обновления скорости VIO", s.vio_velocity_updates, d(s.vio_velocity_updates, cs?.vio_velocity_updates, 0, "", null)],
+        ["Отбраковки / пропуски VIO", `${s.vio_rejections} / ${s.vio_dropped_frames}`],
+        ["Коррекции наклонов по горизонту", s.horizon_updates, d(s.horizon_updates, cs?.horizon_updates, 0, "", null)],
+        ["Коррекции курса / позиции по берегу", `${s.shore_heading_updates} / ${s.shore_position_updates}`],
+        ["Время видимости берега", reportNumber(s.shoreline_active_s, 2, "с")],
         ["Отбраковано IST8310", s.magnetic_rejections, d(s.magnetic_rejections, cs?.magnetic_rejections, 0, "", null)],
         ["Попытки привязки по карте", s.map_fix_attempts], ["Успешные привязки", s.map_corrections],
-        ["Неудачные привязки", s.failed_map_fixes], ["Недоступность VIO", reportNumber(s.vio_outage_s, 2, "с")],
+        ["Неудачные привязки", s.failed_map_fixes], ["Видимых точек стереокамеры", reportNumber(s.landmark_mean_visible_points, 1)],
+        ["Средняя дальность ориентира", reportNumber(s.landmark_mean_range_m, 1, "м")],
+        ["Ошибка согласования 3D-точек", reportNumber(s.landmark_mean_reprojection_m, 3, "м")],
+        ["Недоступность VIO", reportNumber(s.vio_outage_s, 2, "с")],
       ].map(([label, value, deltaHtml = ""]) => reportMetric(label, value, deltaHtml)).join("")}</div></section>
       ${reportSection("Аккумулятор 4S LiPo", [
         ["Начальный заряд", reportNumber(b.initial_soc_pct, 1, "%")],

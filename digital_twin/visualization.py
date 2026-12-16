@@ -182,15 +182,19 @@ def plot_results(mission, logs: list[dict], statistics: dict, output_path: Path)
 
     features = statistics["enabled_features"]
     fixes_text = (
-        f"Привязки по карте: {statistics['map_corrections']} успешно, "
-        f"{statistics['failed_map_fixes']} не выполнено"
+        f"Стереопривязки: {statistics['map_corrections']} успешно, "
+        f"{statistics['failed_map_fixes']} не выполнено; "
+        f"точек {statistics['landmark_mean_visible_points']:.1f}, "
+        f"дальность {statistics['landmark_mean_range_m']:.1f} м"
         if features["landmark_correction"]
         else "Привязка по известным ориентирам: отключена"
     )
     vio_text = (
-        f"Потеря VIO: {statistics['vio_outage_s']:.1f} с"
+        f"Потеря VIO: {statistics['vio_outage_s']:.1f} с; "
+        f"горизонт/курс/берег: {statistics['horizon_updates']}/"
+        f"{statistics['shore_heading_updates']}/{statistics['shore_position_updates']}"
         if features["vio"]
-        else "VIO: отключена пользователем"
+        else "VIO и визуальная привязка по берегу: отключены"
     )
     altimeter_text = (
         "Радиовысотомер: включён"

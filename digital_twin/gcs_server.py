@@ -91,6 +91,7 @@ class LiveTwinSimulation(FlightSimulation):
         self._prev_label = ""
         self._prev_mag_valid = True
         self._prev_vio_avail = True
+        self._prev_shoreline_active = False
         self._prev_fixes = 0
         self._prev_failed_fixes = 0
         self._prev_pos = None
@@ -186,6 +187,16 @@ class LiveTwinSimulation(FlightSimulation):
             else:
                 self._push_event("ok", "VIO: визуальный трекинг восстановлен")
             self._prev_vio_avail = self.vio_available
+
+        if self.features.vio and self.shoreline_active != self._prev_shoreline_active:
+            if self.shoreline_active:
+                self._push_event(
+                    "ok",
+                    "Видна линия берега: горизонт корректирует наклоны, берег — курс и поперечную позицию",
+                )
+            else:
+                self._push_event("info", "Линия берега скрыта: визуальная привязка у моста завершена")
+            self._prev_shoreline_active = self.shoreline_active
 
         if self.successful_fixes > self._prev_fixes:
             self._prev_fixes = self.successful_fixes
@@ -373,7 +384,15 @@ class LiveTwinSimulation(FlightSimulation):
                 },
                 "opt": {
                     "vio_available": bool(self.vio_available),
+                    "vio_quality": safe_float(self.vio.quality),
+                    "vio_status": self.vio.tracking_status,
+                    "vio_updates": int(self.vio_updates),
+                    "vio_rejections": int(self.vio_rejections),
                     "vio_outage_s": safe_float(self.vio_outage_s),
+                    "shoreline_active": bool(self.shoreline_active),
+                    "horizon_accepted": bool(self.horizon_accepted),
+                    "shore_heading_accepted": bool(self.shore_heading_accepted),
+                    "shore_position_accepted": bool(self.shore_position_accepted),
                     "radar_agl_m": safe_float(self.last_radar_agl_m),
                     "fixes_ok": int(self.successful_fixes),
                     "fixes_fail": int(self.failed_fixes),

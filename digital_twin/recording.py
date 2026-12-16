@@ -18,7 +18,7 @@ from mission import Mission
 
 
 RECORDING_FORMAT_VERSION = 1
-SIMULATION_MODEL_VERSION = "2026.12-nav-accuracy-safe-landing-v5"
+SIMULATION_MODEL_VERSION = "2026.12-stereo-landmark-geometry-v9"
 
 
 def _json_safe(value: Any) -> Any:

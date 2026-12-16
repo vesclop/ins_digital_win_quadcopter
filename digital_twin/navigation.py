@@ -313,6 +313,7 @@ class ErrorStateINS:
         measured_velocity: np.ndarray,
         sigma_m_s: np.ndarray,
         sample_time_s: float | None = None,
+        apply_gate: bool = False,
     ) -> bool:
         """Принимает трёхкомпонентную скорость радара или VIO с компенсацией задержки."""
         compensated_velocity = measured_velocity
@@ -327,7 +328,57 @@ class ErrorStateINS:
             compensated_velocity - self.solution.velocity,
             matrix,
             np.diag(sigma_m_s**2),
-            apply_gate=False,
+            apply_gate=apply_gate,
+        )
+
+    def update_horizon(self, measured_up_body: np.ndarray, sigma_deg: float) -> bool:
+        """Корректирует крен и тангаж по направлению местной вертикали, не меняя курс напрямую."""
+        matrix = np.zeros((3, 15))
+        rotation = rotation_matrix_from_quaternion(self.solution.attitude)
+        up_enu = np.array([0.0, 0.0, 1.0])
+        predicted_up_body = rotation.T @ up_enu
+        matrix[:, 6:9] = -rotation.T @ skew(up_enu)
+        return self._update(
+            measured_up_body - predicted_up_body,
+            matrix,
+            np.eye(3) * np.deg2rad(sigma_deg) ** 2,
+        )
+
+    def update_lateral_position(
+        self,
+        axis_enu: np.ndarray,
+        reference_xy: np.ndarray,
+        measured_offset_m: float,
+        sigma_m: float,
+    ) -> bool:
+        """Корректирует только проекцию позиции на известную горизонтальную ось."""
+        matrix = np.zeros((1, 15))
+        matrix[0, 0:2] = axis_enu
+        predicted_offset = float(axis_enu @ (self.solution.position[:2] - reference_xy))
+        return self._update(
+            np.array([measured_offset_m - predicted_offset]),
+            matrix,
+            np.array([[sigma_m**2]]),
+        )
+
+    def update_landmark_relative(
+        self,
+        measured_relative_body: np.ndarray,
+        landmark_position_enu: np.ndarray,
+        camera_offset_body: np.ndarray,
+        covariance: np.ndarray,
+    ) -> bool:
+        """Принимает относительное положение известного ориентира в осях корпуса."""
+        rotation = rotation_matrix_from_quaternion(self.solution.attitude)
+        relative_enu = landmark_position_enu - self.solution.position
+        predicted_relative = rotation.T @ relative_enu - camera_offset_body
+        matrix = np.zeros((3, 15))
+        matrix[:, 0:3] = -rotation.T
+        matrix[:, 6:9] = -rotation.T @ skew(relative_enu)
+        return self._update(
+            measured_relative_body - predicted_relative,
+            matrix,
+            covariance,
         )
 
     def update_altitude(self, measured_altitude: float, sigma_m: float) -> bool:
